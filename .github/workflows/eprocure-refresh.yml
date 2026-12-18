@@ -28,8 +28,12 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    # Registry ~5 min + events (Posted + 3 Historical years, ~290 grid pages)
-    # ~25 min; the events step self-budgets at 35 so this stays the backstop.
+    # Setup + registry + publish ~3 min (2026-12-01 green run). Events
+    # self-budget at 35 min, but a session already walking at the deadline
+    # finishes: up to ~6 min (113 turns x ~2.8 s, measured live 2026-12-18;
+    # that day's full live run ended at 36.5 min after 21 overlay resets).
+    # Worst case ~44 min, ~47 if the registry's first connection black-holes
+    # once (~130 s, then a retry), so 50 stays the backstop.
     timeout-minutes: 50
     env:
       PYTHONUNBUFFERED: "1" # a killed run must still show how far it got
@@ -72,7 +76,7 @@ jobs:
         continue-on-error: true
         run: python -m src.eprocure extract-events --budget-minutes 35
 
-      # Any slice this run did not bank (failed twice or budget-skipped), or that
+      # Any slice this run did not bank (failed every try or budget-skipped), or that
       # shrank below its floor against the published copy (a retry that read the
       # wrong result set — 2026-11-10's Historical 2025 held 385 rows, not ~5,600),
       # is replaced by the published copy, so publishing never drops good rows.

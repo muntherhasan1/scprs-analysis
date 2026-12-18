@@ -48,7 +48,9 @@ import sqlite3
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+from time import monotonic
 
+from playwright.sync_api import Error as PWError
 from playwright.sync_api import TimeoutError as PWTimeout
 from playwright.sync_api import sync_playwright
 
@@ -99,6 +101,31 @@ class EprocureError(RuntimeError):
     """An eProcure extraction step failed in a way worth surfacing clearly."""
 
 
+# A connection the site or its firewall drops (net::ERR_CONNECTION_TIMED_OUT,
+# ERR_EMPTY_RESPONSE) is usually brief: on 2026-12-29 one ended a refresh while
+# the site answered minutes later. A black-holed connect takes ~130 s to fail,
+# so retries also stop on elapsed time, keeping the job under timeout-minutes.
+_GOTO_TRIES = 3
+_GOTO_RETRY_WINDOW_S = 180
+
+
+def _goto(page, url: str, timeout_ms: int) -> None:
+    """Open ``url``, retrying a failed connection. Timeouts and other errors
+    pass straight through: the callers have their own handling for those."""
+    t0 = monotonic()
+    for attempt in range(1, _GOTO_TRIES + 1):
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            return
+        except PWError as e:
+            if isinstance(e, PWTimeout) or "net::ERR_" not in str(e):
+                raise
+            if attempt == _GOTO_TRIES or monotonic() - t0 > _GOTO_RETRY_WINDOW_S:
+                raise EprocureError(f"Could not connect after {attempt} tries: {e}") from e
+            print(f"connection failed ({e}); trying again in {15 * attempt}s")
+            page.wait_for_timeout(15_000 * attempt)
+
+
 # ------------------------------------------------------------------ extraction
 
 
@@ -121,7 +148,7 @@ def download_registry(
         page = ctx.new_page()
         watch = PageWatch(page, "registry")
         try:
-            page.goto(REGISTRY_URL, wait_until="domcontentloaded", timeout=timeout_ms)
+            _goto(page, REGISTRY_URL, timeout_ms)
             page.wait_for_selector(f'[id="{_CERT_FLAG.format(0)}"]', timeout=timeout_ms)
 
             # Each check can trigger a server round trip; pace them, then verify
@@ -303,8 +330,22 @@ def write_registry(df, banner_total: int, db_path: Path = DB_PATH) -> dict:
 #   (registry: "1-10 of 21450"; SCPRS: "1 to 200 of 206") — see #49 for why
 #   formats are read from live text, never assumed.
 # - The grid's Download button never produces a file (verified twice, 240s);
-#   pagination via the pager's Next button is the working mechanism. Posted
-#   renders in one page; Historical chunks at 50 rows.
+#   pagination via the pager is the working mechanism (View All is never
+#   offered). Posted renders in one page; Historical chunks at 50 rows. Last
+#   shows a FULL window ending at the total ("5567-5616 of 5616"), so windows
+#   paged back from Last don't align with Next's (5601-5616).
+# - The relay (behind an AWS load balancer) now and then answers with the
+#   component's DEFAULT page — Posted, no Year select, row 1 — as if the
+#   session's search never happened. Measured 2026-12-18: those answers take
+#   ~5 s (building the component from scratch, like a cold page load) where a
+#   healthy round trip takes 0.3-1 s, and they hit any request: choosing
+#   Historical, the year, the search, a page turn. The 2026-12-16 run lost 5 of
+#   6 Historical attempts to it; a live probe saw 2 in ~27 requests. A
+#   113-page year rarely survives one walk, so ``_read_slice`` banks rows by
+#   position and resumes in a new session from the nearer end.
+# - The page opens with the Posted list already rendered, so a Historical
+#   search's first window must be a NEW render (2026-11-24 and 12-08: every
+#   Historical year "completed" with that run's Posted count, 357 and 353).
 EVENTS_URL = "https://caleprocure.ca.gov/pages/Events-BS3/event-search.aspx"
 _BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -314,7 +355,14 @@ EVENTS_BANNER = r"Showing Results (\d[\d,]*)-(\d[\d,]*) of (\d[\d,]*)"
 _EVENT_STATUS = '[id="RESP_INQA_WK_ZZ_EVENT_STATUS"]'
 _EVENT_YEAR = '[id="RESP_INQA_WK_YEAR"]'  # only rendered in Historical mode
 _EVENT_SEARCH = '[id="RESP_INQA_WK_INQ_AUC_GO_PB"]'
-_EVENT_NEXT = 'button[aria-label="Next"]:visible'
+_RELAY = "/nlx3/"  # every overlay control round-trips through this path
+_TURN_TIMEOUT_MS = 60_000  # one page turn (healthy: ~1-3 s incl. the row clone)
+_FORM_TIMEOUT_MS = 15_000  # the form's re-render after its relay answer (<1 s live)
+_POLL_MS = 1500
+# New sessions one slice may open after overlay resets before it fails. At the
+# reset rate that fits the record (1 of 6 Historical attempts survived
+# 2026-12-16, ~2% of requests) a year needs ~2-3; the run budget bounds it too.
+_MAX_RESETS = 12
 # Overlay grid cells carry stable data-if-label attributes; ids are cloned.
 _EVENT_CELLS = {
     "event_id": "tdEventId",
@@ -385,115 +433,275 @@ def _tidy_event(raw: dict, search_status: str, search_year: int | None) -> dict:
     return row
 
 
-def _page_signature(page) -> str:
-    """First visible event id + visible row count — cheap identity of the
-    currently rendered grid page, used to reject stale reads mid re-render."""
-    return page.evaluate(
-        """() => {
-          const tds = [...document.querySelectorAll("td[data-if-label='tdEventId']")]
-                        .filter(td => td.offsetParent !== null);
-          return tds.length ? tds[0].innerText.trim() + '|' + tds.length : '';
-        }"""
-    )
+_FORM_JS = """() => {
+  const shown = id => [...document.querySelectorAll(`[id="${id}"]`)]
+                        .find(el => el.offsetParent !== null);
+  const chosen = el => el && el.options[el.selectedIndex]
+                        ? el.options[el.selectedIndex].text.trim() : null;
+  return [chosen(shown("RESP_INQA_WK_ZZ_EVENT_STATUS")), chosen(shown("RESP_INQA_WK_YEAR"))];
+}"""
+# First visible event id + visible row count: cheap identity of the rendered
+# window, so a poll can tell a new render from the one before it.
+_SIGNATURE_JS = """() => {
+  const tds = [...document.querySelectorAll("td[data-if-label='tdEventId']")]
+                .filter(td => td.offsetParent !== null);
+  return tds.length ? tds[0].innerText.trim() + '|' + tds.length : '';
+}"""
+_ROWS_JS = """(cells) => [...document.querySelectorAll("tr[data-if-cloned-from='tblBodyTr']")]
+  .filter(tr => tr.offsetParent !== null)
+  .map(tr => Object.fromEntries(Object.entries(cells).map(([k, label]) => {
+     const td = tr.querySelector(`td[data-if-label='${label}']`);
+     return [k, td ? td.innerText : ""];
+  })))"""
 
 
-def _poll_events_page(
-    page, timeout_ms: int, expect_start: int | None = None, prev_sig: str | None = None
-) -> tuple[int, int, int]:
-    """Wait until the grid shows the expected window *and* its rows are rendered.
+class _Overlay:
+    """The CSCR overlay page in one PeopleSoft session: the thin Playwright
+    layer under ``_read_slice``. Each control waits for its relay round trip
+    instead of a fixed sleep, because the slow answer is the one that resets
+    the search: a fixed 4 s wait verified the form before that answer landed."""
 
-    Three conditions, all from live page state (never a fixed sleep): the banner's
-    window starts at ``expect_start`` (the relay round trip finished), at least
-    the window's row count is visible (the overlay clones PeopleSoft rows into
-    its table a few seconds *after* the banner text lands — scraping at banner
-    time reads an empty grid), and the page signature moved past ``prev_sig``
-    (not a stale render of the previous page). Returns ``(start, end, total)``.
-    """
+    def __init__(self, page, timeout_ms: int) -> None:
+        self.page = page
+        self.timeout_ms = timeout_ms
+
+    def open(self) -> None:
+        _goto(self.page, EVENTS_URL, self.timeout_ms)
+        self.page.wait_for_selector(f"{_EVENT_STATUS}:visible", timeout=self.timeout_ms)
+        self.page.wait_for_timeout(5000)  # the overlay's own load-time round trips settle
+
+    def wait(self, ms: int) -> None:
+        self.page.wait_for_timeout(ms)
+
+    def form(self) -> tuple[str | None, str | None]:
+        """The shown Event Status and Published Year (None: not rendered)."""
+        status, year = self.page.evaluate(_FORM_JS)
+        return status, year
+
+    def grid(self) -> tuple[int, int, int, str, int] | None:
+        """``(start, end, total, signature, visible_rows)`` of the rendered
+        window, or None while no result banner is shown."""
+        m = re.search(EVENTS_BANNER, self.page.inner_text("body"))
+        if not m:
+            return None
+        start, end, total = (int(g.replace(",", "")) for g in m.groups())
+        sig = self.page.evaluate(_SIGNATURE_JS)
+        return start, end, total, sig, int(sig.split("|")[1]) if sig else 0
+
+    def rows(self) -> list[dict]:
+        """The rendered window's rows, read via their data-if-label cells."""
+        return self.page.evaluate(_ROWS_JS, _EVENT_CELLS)
+
+    def _relay(self, action, timeout_ms: int) -> None:
+        with self.page.expect_response(
+            lambda r: _RELAY in r.url and r.request.method == "POST", timeout=timeout_ms
+        ):
+            action()
+
+    def select_status(self, label: str) -> None:
+        box = self.page.locator(f"{_EVENT_STATUS}:visible").first
+        self._relay(lambda: box.select_option(label=label), self.timeout_ms)
+
+    def select_year(self, year: int) -> None:
+        box = self.page.locator(f"{_EVENT_YEAR}:visible").first
+        self._relay(lambda: box.select_option(label=str(year)), self.timeout_ms)
+
+    def search(self) -> None:
+        self._relay(self.page.locator(f"{_EVENT_SEARCH}:visible").first.click, self.timeout_ms)
+
+    def turn(self, button: str) -> None:
+        """Press a pager button: Next, Previous or Last."""
+        selector = f'button[aria-label="{button}"]:visible'
+        self.page.wait_for_timeout(750)  # pace the relay between turns (WAF etiquette)
+        self.page.wait_for_selector(selector, timeout=_TURN_TIMEOUT_MS)
+        self._relay(self.page.locator(selector).first.click, _TURN_TIMEOUT_MS)
+
+
+class _OverlayReset(EprocureError):
+    """The overlay came back as its default Posted page (see the notes above
+    EVENTS_URL), or the rows no longer line up: this session's search is gone."""
+
+
+class _StuckTurn(EprocureError):
+    """A page turn never landed: the relay swallowed the click or the window
+    never rendered."""
+
+
+def _await_form(ov, label: str, year: str | None) -> None:
+    """Wait for the form to show ``label`` (and, for Historical, a rendered
+    Year select showing ``year`` if given). A status other than the one chosen
+    means the relay's answer reset the component."""
+    status = shown_year = None
+    for _ in range(_FORM_TIMEOUT_MS // 500):
+        status, shown_year = ov.form()
+        if status and status != label:
+            raise _OverlayReset(f"chose {label}, the form came back {status!r}")
+        year_ok = label != "Historical" or (
+            shown_year is not None and (year is None or shown_year == year)
+        )
+        if status == label and year_ok:
+            return
+        ov.wait(500)
+    raise _OverlayReset(f"chose {label} {year or ''}; the form shows {status!r} / {shown_year!r}")
+
+
+def _await_window(
+    ov, label: str, timeout_ms: int, accept, prev_sig: str | None = None
+) -> tuple[int, int, int, str]:
+    """Wait for a fully rendered window that ``accept(start, end, total)``
+    takes. The overlay clones rows into its table a few seconds after the
+    banner lands, so every row of the window must be visible; ``prev_sig``
+    rejects a lingering earlier render. Returns ``(start, end, total, sig)``."""
     waited = 0
     while waited < timeout_ms:
-        page.wait_for_timeout(1500)
-        waited += 1500
-        m = re.search(EVENTS_BANNER, page.inner_text("body"))
-        if not m:
+        ov.wait(_POLL_MS)
+        waited += _POLL_MS
+        status, _ = ov.form()
+        if status and status != label:
+            raise _OverlayReset(f"the form reverted to {status!r}")
+        g = ov.grid()
+        if g is None:
             continue
-        start, end, total = (int(g.replace(",", "")) for g in m.groups())
-        if expect_start is not None and start != expect_start:
+        start, end, total, sig, visible = g
+        if not accept(start, end, total) or visible != end - start + 1:
             continue
-        visible_sig = _page_signature(page)
-        if not visible_sig or int(visible_sig.split("|")[1]) < end - start + 1:
+        if prev_sig is not None and sig == prev_sig:
             continue
-        if prev_sig is not None and visible_sig == prev_sig:
-            continue
-        return start, end, total
-    what = "appeared" if expect_start is None else f"reached row {expect_start}"
-    raise EprocureError(f"Events banner/rows never {what}; the search/page turn did not complete.")
+        return start, end, total, sig
+    raise _StuckTurn("the result window never rendered")
 
 
-def _scrape_events_page(page) -> list[dict]:
-    """Read the visible grid rows via their data-if-label cells."""
-    return page.evaluate(
-        """(cells) => [...document.querySelectorAll("tr[data-if-cloned-from='tblBodyTr']")]
-             .filter(tr => tr.offsetParent !== null)
-             .map(tr => Object.fromEntries(Object.entries(cells).map(([k, label]) => {
-                const td = tr.querySelector(`td[data-if-label='${label}']`);
-                return [k, td ? td.innerText : ""];
-             })))""",
-        _EVENT_CELLS,
-    )
+def _search(ov, year: int | None, timeout_ms: int) -> tuple[int, int, int, str]:
+    """Run the slice's search in a fresh session; returns its first window."""
+    label = "Historical" if year else "Posted"
+    if ov.form()[0] != label:
+        ov.select_status(label)
+        _await_form(ov, label, None)
+    if year:
+        ov.select_year(year)
+        _await_form(ov, label, str(year))
+    # The page opens showing the Posted list: a year's first window must be a
+    # new render, never that list (for Posted it IS the list, so no guard).
+    before = ov.grid() if year else None
+    ov.search()
+    try:
+        return _await_window(
+            ov, label, timeout_ms, lambda s, e, t: s == 1, prev_sig=before[3] if before else None
+        )
+    except _StuckTurn as e:
+        raise EprocureError(f"the {label} search never rendered its results") from e
 
 
-def _collect_slice(
-    page, timeout_ms: int, prev_sig: str | None = None
-) -> tuple[list[dict], int, str]:
-    """After a search: paginate the whole result grid.
+def _moved(button: str, start: int, end: int):
+    """The windows a press of ``button`` from ``start..end`` may land on: moved
+    that way without a gap (Last: the window that ends at the total)."""
+    if button == "Next":
+        return lambda s, e, t: start < s <= end + 1
+    if button == "Previous":
+        return lambda s, e, t: s < start and e >= start - 1
+    return lambda s, e, t: e == t
 
-    Returns ``(rows, banner_total, last_page_signature)``. ``prev_sig`` is the
-    previous slice's final page signature: right after a new search the OLD
-    slice's banner and rows are still rendered, so without it the first poll
-    could return (and scrape!) the previous slice's grid as this slice's page 1.
-    The expected next window comes from the banner's own ``end + 1`` (server
-    truth), never from our local row count — so one odd render can't drift the
-    expectation and stall the walk. A page turn that doesn't land within its
-    poll window gets ONE re-click (the relay occasionally swallows a click)
-    before the slice fails.
-    """
-    _, end, total = _poll_events_page(page, timeout_ms, prev_sig=prev_sig)
-    rows = _scrape_events_page(page)
-    sig = _page_signature(page)
-    retried = False
-    while end < total:
+
+def _turn(ov, label: str, button: str, start: int, end: int, sig: str) -> tuple[int, int, int, str]:
+    """Press ``button`` and wait for the window it moves to. One re-click when
+    the relay swallows a click (seen live) before the turn counts as stuck."""
+    for attempt in (1, 2):
         try:
-            page.wait_for_timeout(750)  # pace the relay between turns (WAF etiquette)
-            page.wait_for_selector(_EVENT_NEXT, timeout=60_000)
-            page.locator(_EVENT_NEXT).first.click()
-            _, end, total = _poll_events_page(
-                page, min(timeout_ms, 60_000), expect_start=end + 1, prev_sig=sig
+            ov.turn(button)
+            return _await_window(ov, label, _TURN_TIMEOUT_MS, _moved(button, start, end), sig)
+        except (_StuckTurn, PWTimeout) as e:
+            if attempt == 2:
+                raise _StuckTurn(f"{button} from rows {start}-{end} never landed") from e
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _event_key(row: dict) -> tuple[str, str]:
+    return tuple(" ".join((row.get(k) or "").split()) for k in ("event_id", "department_name"))
+
+
+def _bank(got: dict[int, dict], start: int, rows: list[dict]) -> None:
+    """File a window's rows by position. Where an earlier read already holds a
+    position it must be the same event; otherwise the list moved under us and
+    nothing read so far can be trusted."""
+    for pos, row in enumerate(rows, start):
+        prev = got.get(pos)
+        if prev is not None and _event_key(prev) != _event_key(row):
+            got.clear()
+            raise _OverlayReset(
+                f"row {pos} held {_event_key(prev)} and now {_event_key(row)}: the list moved"
             )
-        except (EprocureError, PWTimeout):
-            if not retried:
-                retried = True  # the relay occasionally swallows a click/render
-                continue
-            if len(rows) >= total * _COMPLETE_RATIO:
-                # A stuck turn this close to the end (seen live on a final
-                # 1-row page) is within the same churn tolerance the write
-                # gate applies — keep the slice rather than losing it.
-                print(f"events: page turn stuck at {len(rows)}/{total}; within tolerance")
-                break
-            raise
-        retried = False
-        sig = _page_signature(page)
-        rows.extend(_scrape_events_page(page))
-    return rows, total, sig
+        got[pos] = row
 
 
-def _verify_select(page, selector: str, want: str) -> None:
-    """Raise unless the select actually committed (silently-uncommitted filters
-    would extract the wrong slice — same failure family as the SCPRS dates)."""
-    got = page.locator(f"{selector}:visible").first.evaluate(
-        "el => el.options[el.selectedIndex] ? el.options[el.selectedIndex].text.trim() : ''"
-    )
-    if got != want:
-        raise EprocureError(f"Filter {selector} shows {got!r}, wanted {want!r} — not searching.")
+def _read_slice(
+    open_session,
+    key: str,
+    year: int | None,
+    *,
+    timeout_ms: int,
+    max_resets: int = _MAX_RESETS,
+    deadline: float | None = None,
+) -> tuple[list[dict], int]:
+    """Read one slice's whole result list; returns ``(rows, banner_total)``.
+
+    Rows are banked by position (1..total), so a session the relay resets
+    loses nothing already read: a new session searches again and pages in from
+    whichever end is nearer the unread gap, Next from the first window or Last
+    then Previous. (Restarting at the top re-crosses every page already read,
+    each turn another chance of a reset; that is why a 113-page year rarely
+    finished.) Windows from Last don't align with Next's, so positions, not
+    pages, are the unit; where reads overlap they must agree, and a changed
+    total starts the slice over.
+
+    ``open_session()`` opens a fresh overlay session (closing the last). Gives
+    up after ``max_resets`` resets, or at a reset once ``deadline`` (monotonic)
+    has passed. A stuck turn with >=99% read keeps the slice (the write gate's
+    own tolerance).
+    """
+    label = "Historical" if year else "Posted"
+    got: dict[int, dict] = {}
+    total = 0
+    resets = 0
+    while True:
+        ov = open_session()
+        try:
+            start, end, found, sig = _search(ov, year, timeout_ms)
+            if total and found != total:
+                print(f"events {key}: list changed ({total} -> {found} rows); reading it again")
+                got.clear()
+            total = found
+            _bank(got, start, ov.rows())
+            unread = [p for p in range(1, total + 1) if p not in got]
+            if unread:
+                size = end - start + 1
+                ahead = (unread[0] - 1) // size  # Next turns to the first unread row
+                behind = 1 + max(0, -(-(total - size + 1 - unread[-1]) // size))  # Last + Previous
+                button = "Next"
+                if behind < ahead:
+                    start, end, _, sig = _turn(ov, label, "Last", start, end, sig)
+                    _bank(got, start, ov.rows())
+                    button = "Previous"
+                while len(got) < total:
+                    if (button == "Next" and end >= total) or (button == "Previous" and start <= 1):
+                        raise _OverlayReset(f"reached the end with {len(got)}/{total} rows read")
+                    start, end, _, sig = _turn(ov, label, button, start, end, sig)
+                    _bank(got, start, ov.rows())
+            return [got[p] for p in range(1, total + 1)], total
+        except (_OverlayReset, _StuckTurn) as e:
+            if isinstance(e, _StuckTurn) and total and len(got) >= total * _COMPLETE_RATIO:
+                # A stuck turn this close to the end (seen live on a final 1-row
+                # page) is within the write gate's churn tolerance: keep it.
+                print(f"events {key}: page turn stuck at {len(got)}/{total}; within tolerance")
+                return [got[p] for p in sorted(got)], total
+            resets += 1
+            read = f"{len(got)}/{total or '?'} rows read"
+            if resets > max_resets:
+                raise EprocureError(f"overlay reset {resets} times ({read}); last: {e}") from e
+            if deadline is not None and monotonic() > deadline:
+                raise EprocureError(
+                    f"overlay reset after the budget was spent ({read}): {e}"
+                ) from e
+            print(f"events {key}: overlay reset ({e}); {read}; new session {resets}/{max_resets}")
 
 
 def _event_slice_queue(
@@ -529,6 +737,44 @@ def _check_slice_status(key: str, rows: list[dict], year: int | None) -> None:
 _EVENT_ATTEMPTS = 3  # per slice; the run budget still bounds when an attempt may start
 
 
+class _OverlaySessions:
+    """Fresh overlay sessions for one slice attempt. Each is its own browser
+    CONTEXT (a new PeopleSoft session): reusing a session across searches broke
+    the overlay twice live (the old slice's banner/rows linger while the new
+    search is in flight, and a second search in one PS session can render its
+    grid with the pager permanently hidden); every clean recon run was a
+    session's first search. Keeps the latest page's watch, so a failure is
+    captured from what the page showed last."""
+
+    def __init__(self, browser, label: str, timeout_ms: int) -> None:
+        self.browser = browser
+        self.label = label
+        self.timeout_ms = timeout_ms
+        self.ctx = None
+        self.watch = None
+        self.opened = 0
+
+    def open(self) -> _Overlay:
+        self.close()
+        self.opened += 1
+        self.ctx = self.browser.new_context(user_agent=_BROWSER_UA)
+        page = self.ctx.new_page()
+        suffix = f"-session{self.opened}" if self.opened > 1 else ""
+        self.watch = PageWatch(page, self.label + suffix)
+        overlay = _Overlay(page, self.timeout_ms)
+        overlay.open()
+        return overlay
+
+    def capture(self, error: BaseException) -> None:
+        if self.watch:
+            self.watch.capture(error)
+
+    def close(self) -> None:
+        if self.ctx is not None:
+            self.ctx.close()
+            self.ctx = None
+
+
 def download_events(
     on_slice,
     *,
@@ -538,22 +784,20 @@ def download_events(
     timeout_ms: int = 120_000,
     budget_minutes: float | None = None,
 ) -> list[str]:
-    """Drive the overlay search across the requested slices in one browser session.
+    """Drive the overlay search across the requested slices.
 
     Calls ``on_slice(slice_key, rows, banner_total)`` as each slice completes, so
-    finished slices are banked even if a later one fails. A slice that fails is
-    retried at the back of the queue in a brand-new session, up to
-    ``_EVENT_ATTEMPTS`` tries in all (the overlay stalls a pagination now and
-    then, and Historical searches time out in bursts; one run must not die on a
-    flaky slice) — only a slice that fails every try fails the run, and only
-    after every other slice has been given its chance to bank. With ``budget_minutes``, stops
-    cleanly *between* slices when the budget is spent (each written slice is
-    complete on its own; skipped ones are reported, never half-written). Returns
-    the list of skipped slice keys.
+    finished slices are banked even if a later one fails. Within a slice,
+    overlay resets are resumed in new sessions (``_read_slice``). A slice that
+    still fails is retried at the back of the queue, up to ``_EVENT_ATTEMPTS``
+    tries in all: only a slice that fails every try fails the run, and only
+    after every other slice has been given its chance to bank. With
+    ``budget_minutes``, stops cleanly *between* slices when the budget is
+    spent, and a slice opens no new session after it (each written slice is
+    complete on its own; skipped ones are reported, never half-written).
+    Returns the list of skipped slice keys.
     """
-    from time import monotonic
-
-    t0 = monotonic()
+    deadline = monotonic() + budget_minutes * 60 if budget_minutes is not None else None
     queue = _event_slice_queue(years, include_posted)
     skipped: list[str] = []
     attempts: dict[str, int] = {}
@@ -566,45 +810,22 @@ def download_events(
             while i < len(queue):
                 key, year = queue[i]
                 i += 1
-                if budget_minutes is not None and (monotonic() - t0) / 60 > budget_minutes:
+                if deadline is not None and monotonic() > deadline:
                     skipped.append(key)
                     continue
                 attempts[key] = attempts.get(key, 0) + 1
-                # Fresh CONTEXT (new PeopleSoft session) per slice. Reusing a
-                # session across searches breaks the overlay in ways observed
-                # live twice: the old slice's banner/rows linger while the new
-                # search is in flight, and — cookie-carried server state — a
-                # second search in one PS session can render its grid with the
-                # pager permanently hidden, stalling pagination. Every clean
-                # recon run was a session's first search; mirror that.
-                ctx = browser.new_context(user_agent=_BROWSER_UA)
-                watch = None
+                sessions = _OverlaySessions(
+                    browser, f"events-{key}-attempt{attempts[key]}", timeout_ms
+                )
                 try:
-                    page = ctx.new_page()
-                    watch = PageWatch(page, f"events-{key}-attempt{attempts[key]}")
-                    page.goto(EVENTS_URL, wait_until="domcontentloaded", timeout=timeout_ms)
-                    page.wait_for_selector(f"{_EVENT_STATUS}:visible", timeout=timeout_ms)
-                    page.wait_for_timeout(5000)
-                    label = "Historical" if year else "Posted"
-                    page.locator(f"{_EVENT_STATUS}:visible").first.select_option(label=label)
-                    page.wait_for_timeout(4000)  # round trip may add/remove the year select
-                    _verify_select(page, _EVENT_STATUS, label)
-                    if year:
-                        page.wait_for_selector(f"{_EVENT_YEAR}:visible", timeout=timeout_ms)
-                        page.locator(f"{_EVENT_YEAR}:visible").first.select_option(label=str(year))
-                        page.wait_for_timeout(2000)
-                        _verify_select(page, _EVENT_YEAR, str(year))
-                        # The year select's own round trip can land after the
-                        # status check above; re-check status right before Search.
-                        _verify_select(page, _EVENT_STATUS, label)
-                    page.locator(f"{_EVENT_SEARCH}:visible").first.click()
-                    rows, total, _ = _collect_slice(page, timeout_ms)
+                    rows, total = _read_slice(
+                        sessions.open, key, year, timeout_ms=timeout_ms, deadline=deadline
+                    )
                     _check_slice_status(key, rows, year)
                     status = "historical" if year else "posted"
                     on_slice(key, [_tidy_event(r, status, year) for r in rows], total)
                 except (EprocureError, PWTimeout) as e:
-                    if watch:
-                        watch.capture(e)
+                    sessions.capture(e)
                     if attempts[key] < _EVENT_ATTEMPTS:
                         print(
                             f"events {key}: attempt {attempts[key]} failed ({e}); "
@@ -614,13 +835,12 @@ def download_events(
                     else:
                         failed.append(f"{key}: {e}")
                 except Exception as e:
-                    # Anything else (e.g. goto's net::ERR_EMPTY_RESPONSE) ends the
+                    # Anything else (e.g. a crashed browser) ends the
                     # run: keep what the page showed before the context closes.
-                    if watch:
-                        watch.capture(e)
+                    sessions.capture(e)
                     raise
                 finally:
-                    ctx.close()
+                    sessions.close()
         finally:
             browser.close()
     if failed:
