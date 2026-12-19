@@ -232,3 +232,17 @@ def test_extract_events_posted_only_queues_no_historical_years(monkeypatch, tmp_
     assert seen == {"years": (), "posted": True}
     eprocure.extract_events(tmp_path / "e.db", years=None)
     assert seen["years"] == eprocure.default_event_years()
+
+
+def test_check_slice_status_rejects_posted_list_as_historical():
+    """Live 2026-12-08: historical:2024 came back as the Posted list (353 rows,
+    all 'Posted'). That must fail the attempt so it retries, not bank."""
+    posted = [{"status": "Posted"}] * 353
+    with pytest.raises(eprocure.EprocureError, match="Historical filter did not take"):
+        eprocure._check_slice_status("historical:2024", posted, 2024)
+    # The Posted slice itself is of course all Posted.
+    eprocure._check_slice_status("posted", posted, None)
+    # A real Historical slice (closed events, a stray Posted row) passes.
+    hist = [{"status": "Event Completed"}] * 99 + [{"status": "Posted"}]
+    eprocure._check_slice_status("historical:2024", hist, 2024)
+    eprocure._check_slice_status("historical:2024", [], 2024)

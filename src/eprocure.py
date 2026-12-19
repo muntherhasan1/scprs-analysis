@@ -476,6 +476,30 @@ def _verify_select(page, selector: str, want: str) -> None:
         raise EprocureError(f"Filter {selector} shows {got!r}, wanted {want!r} — not searching.")
 
 
+def _check_slice_status(key: str, rows: list[dict], year: int | None) -> None:
+    """Raise unless a Historical slice's rows are actually historical.
+
+    Seen live (2026-11-24, 2026-12-08): both filters verified committed, yet the
+    search returned the live Posted list (353 rows, status mix "Posted 353")
+    labelled as historical:2024/2025. Completeness passed (rows == banner), so
+    only the publish shrink gate caught it — after the attempt had already
+    been counted a success and could not retry. Historical grids carry closed
+    events ("Event Completed", ...); a majority of "Posted" means the
+    Historical filter never took, so fail the attempt and let it retry.
+    """
+    if not year or not rows:
+        return
+    posted = sum(1 for r in rows if (r.get("status") or "").strip().lower() == "posted")
+    if posted * 2 > len(rows):
+        raise EprocureError(
+            f"Events slice {key!r} returned the Posted list ({posted}/{len(rows)} rows "
+            "status 'Posted'); the Historical filter did not take."
+        )
+
+
+_EVENT_ATTEMPTS = 3  # per slice; the run budget still bounds when an attempt may start
+
+
 def download_events(
     on_slice,
     *,
@@ -489,10 +513,11 @@ def download_events(
 
     Calls ``on_slice(slice_key, rows, banner_total)`` as each slice completes, so
     finished slices are banked even if a later one fails. A slice that fails is
-    retried ONCE, at the back of the queue in a brand-new session (the overlay
-    stalls a pagination now and then; one 20-minute run must not die on a single
-    flaky slice) — only a twice-failed slice fails the run, and only after every
-    other slice has been given its chance to bank. With ``budget_minutes``, stops
+    retried at the back of the queue in a brand-new session, up to
+    ``_EVENT_ATTEMPTS`` tries in all (the overlay stalls a pagination now and
+    then, and Historical searches time out in bursts; one run must not die on a
+    flaky slice) — only a slice that fails every try fails the run, and only
+    after every other slice has been given its chance to bank. With ``budget_minutes``, stops
     cleanly *between* slices when the budget is spent (each written slice is
     complete on its own; skipped ones are reported, never half-written). Returns
     the list of skipped slice keys.
@@ -541,13 +566,20 @@ def download_events(
                         page.locator(f"{_EVENT_YEAR}:visible").first.select_option(label=str(year))
                         page.wait_for_timeout(2000)
                         _verify_select(page, _EVENT_YEAR, str(year))
+                        # The year select's own round trip can land after the
+                        # status check above; re-check status right before Search.
+                        _verify_select(page, _EVENT_STATUS, label)
                     page.locator(f"{_EVENT_SEARCH}:visible").first.click()
                     rows, total, _ = _collect_slice(page, timeout_ms)
+                    _check_slice_status(key, rows, year)
                     status = "historical" if year else "posted"
                     on_slice(key, [_tidy_event(r, status, year) for r in rows], total)
                 except (EprocureError, PWTimeout) as e:
-                    if attempts[key] < 2:
-                        print(f"events {key}: attempt failed ({e}); retrying once at the end")
+                    if attempts[key] < _EVENT_ATTEMPTS:
+                        print(
+                            f"events {key}: attempt {attempts[key]} failed ({e}); "
+                            "retrying at the end of the queue"
+                        )
                         queue.append((key, year))
                     else:
                         failed.append(f"{key}: {e}")
