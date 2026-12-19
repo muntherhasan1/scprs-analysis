@@ -592,8 +592,9 @@ def test_events_capture_evidence_on_each_attempt_before_the_session_closes(monke
     )
     with pytest.raises(eprocure.EprocureError, match="posted"):
         eprocure.download_events(lambda *_a: None, years=())
-    assert calls == ["capture", "close", "capture", "close", "browser-close"]
-    assert _captured(evidence) == ["events-posted-attempt1", "events-posted-attempt2"]
+    n = eprocure._EVENT_ATTEMPTS
+    assert calls == ["capture", "close"] * n + ["browser-close"]
+    assert _captured(evidence) == [f"events-posted-attempt{i}" for i in range(1, n + 1)]
 
 
 def test_events_capture_evidence_on_an_unexpected_error_too(monkeypatch, tmp_path):
@@ -823,3 +824,17 @@ def test_weekly_rebuild_carries_published_detail_reads(tmp_path):
     fcon.close()
     missing = eprocure.carry_forward_event_details(fresh, tmp_path / "absent.db", lambda _p: False)
     assert missing["carried"] == 0
+
+
+def test_check_slice_status_rejects_posted_list_as_historical():
+    """Live 2026-12-08: historical:2024 came back as the Posted list (353 rows,
+    all 'Posted'). That must fail the attempt so it retries, not bank."""
+    posted = [{"status": "Posted"}] * 353
+    with pytest.raises(eprocure.EprocureError, match="Historical filter did not take"):
+        eprocure._check_slice_status("historical:2024", posted, 2024)
+    # The Posted slice itself is of course all Posted.
+    eprocure._check_slice_status("posted", posted, None)
+    # A real Historical slice (closed events, a stray Posted row) passes.
+    hist = [{"status": "Event Completed"}] * 99 + [{"status": "Posted"}]
+    eprocure._check_slice_status("historical:2024", hist, 2024)
+    eprocure._check_slice_status("historical:2024", [], 2024)
