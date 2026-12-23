@@ -569,7 +569,7 @@ def test_history_null_version_is_not_reappended(tmp_path):
     model._ensure_schema(con)
     con.execute(
         "INSERT INTO purchases (business_unit, purchase_document, version, grand_total, "
-        "department_name) VALUES ('8660','N',NULL,10.0,'PUC')"
+        "start_date, department_name) VALUES ('8660','N',NULL,10.0,'2023-08-01','PUC')"
     )
     con.commit()
     con.close()
@@ -1537,6 +1537,87 @@ def test_governed_award_classes_and_procurement_view(tmp_path, monkeypatch):
             "(SELECT canonical_name FROM gold_document WHERE purchase_document = 'FR')"
         ).fetchone()[0]
         assert pct == pytest.approx(round(100 * 100 / 450, 1))
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize(
+    ("check", "old", "new"),
+    [
+        # the 2026-12 bug: a supplier headline that counts class X
+        ("supplier_headline_reconciles", "agg.procurement_value", "agg.total_value"),
+        # the breakdown view and the fact disagree on what is procurement
+        ("department_headline_reconciles", "NOT IN ('X', 'Q')", "NOT IN ('Q')"),
+    ],
+)
+def test_headline_off_its_breakdown_fails_the_build(tmp_path, monkeypatch, check, old, new):
+    src = tmp_path / "scprs.db"
+    _seed_source(src)
+    con = sqlite3.connect(src)
+    con.execute(
+        "INSERT INTO purchases (business_unit, purchase_document, version, grand_total, "
+        "start_date, acquisition_type_sub_type, acquisition_method, supplier_id, supplier_name, "
+        "status, department_name) VALUES ('8660', 'IA', '1', 1000.0, '2023-08-01', "
+        "'NON-IT Services', 'Exempt by Law - Interagency Agreement - NON-COMPETITIVELY BID', "
+        "'S1', 'Acme', 'Active', 'PUC')"
+    )
+    con.commit()
+    con.close()
+
+    def build(name):
+        return warehouse.build_all(
+            wh_path=tmp_path / name,
+            source_path=src,
+            enrichment_db=tmp_path / "e.db",
+            cmas_db=tmp_path / "c.db",
+            eprocure_db=tmp_path / "p.db",
+            log=lambda *a: None,
+        )
+
+    good = {d["check"]: d["passed"] for d in build("good.db")["dq"]}
+    assert good[check] is True
+
+    view = "gold_supplier_master" if check.startswith("supplier") else "gold_procurement"
+    real_dq = warehouse.run_dq
+
+    def dq_on_broken_view(con, batch, ts):
+        (sql,) = con.execute("SELECT sql FROM sqlite_master WHERE name = ?", (view,)).fetchone()
+        assert old in sql
+        con.execute(f"DROP VIEW {view}")
+        con.execute(sql.replace(old, f"{new} AS procurement_value" if "agg" in old else new))
+        return real_dq(con, batch, ts)
+
+    monkeypatch.setattr(warehouse, "run_dq", dq_on_broken_view)
+    with pytest.raises(warehouse.DwBuildError, match=check):
+        build("bad.db")
+
+
+def test_a_canonical_supplier_has_one_name(tmp_path, monkeypatch):
+    """The canonical registration (S1) is usually absent from the crosswalk, so its own
+    spelling used to split the entity into two rows of every canonical mart."""
+    from src import supplier_master
+
+    master = {"S2": {"canonical_id": "S1", "canonical_name": "ACME CURATED", "parent_name": None}}
+    monkeypatch.setattr(supplier_master, "load_master", lambda *a: master)
+    src, wh = tmp_path / "scprs.db", tmp_path / "warehouse.db"
+    _seed_source(src)
+    result = warehouse.build_all(
+        wh_path=wh,
+        source_path=src,
+        enrichment_db=tmp_path / "e.db",
+        cmas_db=tmp_path / "c.db",
+        eprocure_db=tmp_path / "p.db",
+        log=lambda *a: None,
+    )
+    assert result["errors"] == []
+    con = sqlite3.connect(wh)
+    try:
+        for mart in ("gold_supplier_master", "gold_canonical_supplier_spend"):
+            rows = con.execute(
+                f"SELECT canonical_name, registration_count, total_value FROM {mart} "  # noqa: S608
+                "WHERE canonical_id = 'S1'"
+            ).fetchall()
+            assert rows == [("ACME CURATED", 2, 5150.0)]
     finally:
         con.close()
 

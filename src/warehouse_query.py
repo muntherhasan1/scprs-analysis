@@ -122,7 +122,11 @@ MART_DESCRIPTIONS: dict[str, str] = {
         "Total spend per real company (canonical vendor, deduped registrations). "
         "Prefer over per-supplier_id marts, which double-count split vendors."
     ),
-    "gold_supplier_master": "One row per canonical vendor (id/name crosswalk); deduped rollups.",
+    "gold_supplier_master": (
+        "One row per canonical vendor (id/name crosswalk); deduped rollups. total_value is "
+        "everything registered in SCPRS; procurement_value leaves out award classes X and Q "
+        "and matches gold_procurement."
+    ),
     "gold_eprocure_posted_opportunity": (
         "Solicitations currently OPEN for bidding on Cal eProcure (live Posted events) — "
         "THE mart for 'what's open for bid / current solicitations / opportunities'."

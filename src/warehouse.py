@@ -1333,7 +1333,9 @@ def _apply_supplier_master(con, master: dict | None = None) -> None:
     (references/supplier_master.csv) remaps duplicate registrations of one vendor
     to a shared canonical_id/canonical_name and tags corporate parents. The parent
     is then propagated to every registration of the same canonical entity so any
-    grouping by canonical_id sees it.
+    grouping by canonical_id sees it. A canonical entity has one name: the canonical
+    registration itself is often not in the crosswalk, and its own spelling would split
+    the entity in every mart grouped by id and name.
     """
     master = supplier_master.load_master() if master is None else master
     for col in ("canonical_id", "canonical_name", "parent_name"):
@@ -1343,8 +1345,6 @@ def _apply_supplier_master(con, master: dict | None = None) -> None:
         "CASE WHEN supplier_id = 'UNKNOWN' THEN ? ELSE supplier_name END",
         (UNKNOWN_SUPPLIER_NAME,),
     )
-    if not master:
-        return
     con.execute(
         "CREATE TEMP TABLE _xref (supplier_id TEXT PRIMARY KEY, canonical_id TEXT, "
         "canonical_name TEXT, parent_name TEXT)"
@@ -1377,6 +1377,15 @@ def _apply_supplier_master(con, master: dict | None = None) -> None:
         "FROM (SELECT canonical_id, MAX(parent_name) AS parent_name FROM dim_supplier "
         "      WHERE parent_name IS NOT NULL GROUP BY canonical_id) AS p "
         "WHERE dim_supplier.canonical_id = p.canonical_id AND dim_supplier.parent_name IS NULL"
+    )
+    # The curated spelling wins where there is one.
+    con.execute(
+        "UPDATE dim_supplier SET canonical_name = n.canonical_name "
+        "FROM (SELECT d.canonical_id, "
+        "      COALESCE(MAX(x.canonical_name), MAX(d.canonical_name)) AS canonical_name "
+        "      FROM dim_supplier d LEFT JOIN _xref x ON x.supplier_id = d.supplier_id "
+        "      GROUP BY d.canonical_id HAVING COUNT(DISTINCT d.canonical_name) > 1) AS n "
+        "WHERE dim_supplier.canonical_id = n.canonical_id"
     )
     con.execute("DROP TABLE _xref")
 
@@ -1548,12 +1557,22 @@ def _build_marts(con):
             FROM fact_document f JOIN dim_supplier s ON s.supplier_key = f.supplier_key
             GROUP BY s.canonical_id, s.canonical_name""",
         # Canonical vendor scorecard: deduped metrics + parent + web firmographics.
+        # award_count / total_value cover everything registered in SCPRS; procurement_*
+        # leave out award classes X and Q (the gold_procurement rule) and are the headline
+        # to show beside a breakdown of gold_procurement (check supplier_headline_reconciles).
         "gold_supplier_master": """
             WITH agg AS (
               SELECT s.canonical_id, s.canonical_name, MAX(s.parent_name) AS parent_name,
                      COUNT(DISTINCT s.supplier_id) AS registration_count,
                      COUNT(*) AS award_count, ROUND(SUM(f.grand_total), 0) AS total_value,
                      COUNT(DISTINCT f.dept_key) AS department_count,
+                     SUM(CASE WHEN COALESCE(f.award_class_override, a.award_class)
+                         NOT IN ('X', 'Q') THEN 1 ELSE 0 END) AS procurement_count,
+                     ROUND(SUM(CASE WHEN COALESCE(f.award_class_override, a.award_class)
+                         NOT IN ('X', 'Q') THEN f.grand_total ELSE 0 END), 2)
+                         AS procurement_value,
+                     COUNT(DISTINCT CASE WHEN COALESCE(f.award_class_override, a.award_class)
+                         NOT IN ('X', 'Q') THEN f.dept_key END) AS procurement_department_count,
                      ROUND(100.0 * SUM(CASE WHEN COALESCE(f.award_class_override,
                            a.award_class) = 'N' THEN f.grand_total ELSE 0 END)
                            / NULLIF(SUM(CASE WHEN COALESCE(f.award_class_override,
@@ -1565,7 +1584,8 @@ def _build_marts(con):
               GROUP BY s.canonical_id, s.canonical_name)
             SELECT agg.canonical_id, agg.canonical_name, agg.parent_name,
                    agg.registration_count, agg.award_count, agg.total_value,
-                   agg.department_count, agg.pct_noncompetitive_value,
+                   agg.department_count, agg.procurement_count, agg.procurement_value,
+                   agg.procurement_department_count, agg.pct_noncompetitive_value,
                    w.org_type, w.hq_city, w.hq_state, w.sb_dvbe, w.website,
                    w.confidence AS profile_confidence
             FROM agg
@@ -2066,6 +2086,43 @@ def _ensure_control(con: sqlite3.Connection) -> None:
     )
 
 
+# A headline may differ from the sum of its breakdown by at most this share, never by more
+# than HEADLINE_CAP (1% of the statewide total would still be over $1B), and by $1 at least,
+# so cent rounding on a tiny supplier is not a failure. app_export applies the same rule to
+# the finished pages.
+HEADLINE_TOLERANCE = 0.01
+HEADLINE_CAP = 1_000_000.0
+HEADLINE_FLOOR = 1.0
+
+
+def headline_limit(total: float) -> float:
+    """The most a headline may differ from a breakdown that adds up to ``total``."""
+    return max(HEADLINE_FLOOR, min(HEADLINE_CAP, HEADLINE_TOLERANCE * abs(total)))
+
+
+def _headline_check_sql(headline_sql: str, key: str) -> str:
+    """Count the entities whose headline is off from gold_procurement's breakdowns.
+
+    ``headline_sql`` yields (id, headline). ``by_all`` is what any complete breakdown (by
+    type, department or supplier) adds up to; ``by_year`` leaves out undated contracts,
+    as the fiscal-year breakdown does."""
+
+    def off(col: str) -> str:
+        return (
+            f"ABS(COALESCE(h.headline, 0) - COALESCE(b.{col}, 0)) > "
+            f"MAX({HEADLINE_FLOOR}, MIN({HEADLINE_CAP}, "
+            f"{HEADLINE_TOLERANCE} * ABS(COALESCE(b.{col}, 0))))"
+        )
+
+    return (
+        f"WITH h AS ({headline_sql}), b AS (SELECT {key} AS id, SUM(grand_total) AS by_all, "
+        "SUM(CASE WHEN fiscal_year IS NOT NULL THEN grand_total ELSE 0 END) AS by_year "
+        f"FROM gold_procurement GROUP BY {key}) "
+        f"SELECT COUNT(*) FROM h LEFT JOIN b ON b.id = h.id WHERE {off('by_all')} "
+        f"OR {off('by_year')}"
+    )
+
+
 # (name, severity, scope, sql-returning-a-failure-count). severity 'error' gates
 # the build; 'warn' is an informational finding (e.g. real negative amounts).
 _DQ_CHECKS = [
@@ -2094,6 +2151,31 @@ _DQ_CHECKS = [
         "SELECT ABS((SELECT COUNT(*) FROM (SELECT DISTINCT business_unit, purchase_document "
         "FROM bronze_purchases)) - (SELECT COUNT(*) FROM fact_document) "
         "- (SELECT COUNT(*) FROM gold_superseded_registration))",
+    ),
+    (
+        # 2026-12: supplier pages showed everything registered ($28.2B for one payment
+        # agent) above procurement-only breakdowns ($638M).
+        "supplier_headline_reconciles",
+        "error",
+        "gold_supplier_master.procurement_value vs gold_procurement breakdowns (1%, $1M cap)",
+        _headline_check_sql(
+            "SELECT canonical_id AS id, procurement_value AS headline FROM gold_supplier_master",
+            "canonical_id",
+        ),
+    ),
+    (
+        # The headline is summed from the fact, not from gold_procurement, so a change to
+        # either side's class rule shows up as a difference.
+        "department_headline_reconciles",
+        "error",
+        "fact_document procurement value vs gold_procurement breakdowns (1%, $1M cap)",
+        _headline_check_sql(
+            "SELECT dep.business_unit AS id, SUM(CASE WHEN COALESCE(f.award_class_override, "
+            "a.award_class) NOT IN ('X', 'Q') THEN f.grand_total ELSE 0 END) AS headline "
+            "FROM fact_document f JOIN dim_department dep ON dep.dept_key = f.dept_key "
+            "JOIN dim_acquisition a ON a.acq_key = f.acq_key GROUP BY dep.business_unit",
+            "business_unit",
+        ),
     ),
     (
         # A superseded legacy record is dropped only because its re-registration is
