@@ -53,11 +53,19 @@ jobs:
         # is audited in its own step below: pip-audit resolves all -r files as
         # ONE environment, and gradio's pillow<13 cap can't co-resolve with
         # the pillow>=13 floor in requirements-mcp/dev.txt.
+        #
+        # Temporary (2026-12-23): CVE-2026-137940, a crash in pillow's ImageMath
+        # integer division, affects every release up to 13.0.0. Fixed upstream
+        # (python-pillow/Pillow#10641), due in 13.1.0 on 2027-01-02. Pillow is
+        # here only for matplotlib and nothing in src/ uses ImageMath. When
+        # 13.1.0 is out: raise the pillow floor to it in requirements-mcp/dev.txt
+        # and drop the ignore below.
         run: >
           pip-audit
           -r requirements.txt
           -r requirements-mcp.txt
           -r requirements-dev.txt
+          --ignore-vuln CVE-2026-137940
 
       - name: Dependency vulnerability scan (pip-audit, web app)
         # Accepted risk (2026-10-26; +CVE-2026-112394 raw decoder 2026-10-27;
@@ -69,6 +77,8 @@ jobs:
         # matplotlib PNGs, so none is reachable. Ignored by exact id, so any
         # NEW advisory still fails. Remove this list (and add pillow>=13 to
         # requirements-web.txt) once a gradio release allows pillow 13.
+        # CVE-2026-137940 (ImageMath, 2026-12-23) is the exception: 13.0.0 has it
+        # too, so it goes only when pillow 13.1.0 can be installed here.
         run: >
           pip-audit
           -r requirements-web.txt
@@ -111,6 +121,7 @@ jobs:
           --ignore-vuln CVE-2026-96644
           --ignore-vuln CVE-2026-96778
           --ignore-vuln GHSA-78g4-xqwv-q3g8
+          --ignore-vuln CVE-2026-137940
 
       # Same scanner + baseline as the local pre-commit hook, so CI and dev
       # agree. Layered behind GitHub's native secret scanning + push protection
