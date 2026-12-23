@@ -39,7 +39,13 @@ from urllib.parse import quote
 
 from . import scprs
 from .reconcile import load_fiscal_deferred
-from .warehouse import CMAS_DB, EPROCURE_DB, SERVE_DB, WAREHOUSE_DB
+from .warehouse import (
+    CMAS_DB,
+    EPROCURE_DB,
+    SERVE_DB,
+    WAREHOUSE_DB,
+    headline_limit,
+)
 
 APP_DIR = scprs.DATA_DIR / "app"
 SCHEMA_VERSION = 1
@@ -775,16 +781,101 @@ def _coverage(con) -> tuple[str, str]:
     return con.execute("SELECT MIN(start_date), MAX(start_date) FROM gold_document").fetchone()
 
 
+class HeadlineMismatchError(RuntimeError):
+    """A page's headline total disagrees with its own breakdowns; nothing is exported."""
+
+
+def check_headlines(
+    dept_pages: dict[str, dict],
+    sup_shards: dict[str, dict],
+    overview: dict,
+    insight_pages: dict[str, dict[str, dict]],
+    coverage: dict,
+) -> None:
+    """Raise if any headline is off the sum of a breakdown shown with it by more than
+    `warehouse.headline_limit` (1%, at most $1M).
+
+    The warehouse DQ checks prove the marts agree; this proves the export read the right
+    ones. Compared only where the breakdown is complete: a top-N list when it lists
+    everything, and never the overview's category mix (itemized contracts only).
+    `coverage` is the About page's table: everything registered, less what is not
+    procurement or under review, must be the overview's headline."""
+    everything = {
+        "rows": [
+            {"total_value": coverage["total_value"]},
+            {"total_value": -(coverage["non_procurement_value"] or 0)},
+            {"total_value": -(coverage["quarantined_value"] or 0)},
+        ]
+    }
+    headline = overview["headline"]["total_value"]
+    pages = [
+        ("overview", headline, overview, ["spend_by_fiscal_year", "acquisition_mix", "size_mix"]),
+        ("overview vs meta.json coverage", headline, everything, ["rows"]),
+    ]
+    for vector, by_key in insight_pages.items():
+        for key, p in by_key.items():
+            parts = [k for k in ("spend_by_fiscal_year", "acquisition_mix", "size_mix") if k in p]
+            pages.append((f"{vector} {key}", p["total_value"], p, parts))
+    for bu, p in dept_pages.items():
+        if p["loaded"]:
+            parts = ["spend_by_fiscal_year", "acquisition_mix"]
+            if p["top_suppliers_total_count"] <= TOP_N:
+                parts.append("top_suppliers")
+            pages.append((f"department {bu}", p["total_value"], p, parts))
+    for shard in sup_shards.values():
+        for cid, p in shard.items():
+            parts = ["spend_by_fiscal_year", "acquisition_types"]
+            if p["departments_total_count"] <= TOP_N:
+                parts.append("departments")
+            pages.append((f"supplier {cid}", p["profile"]["total_value"], p, parts))
+    bad = []
+    for label, headline, page, parts in pages:
+        off = []
+        for part in parts:
+            total = sum(r["total_value"] or 0 for r in page[part])
+            gap = abs((headline or 0) - total)
+            if gap > headline_limit(total):
+                off.append((gap, f"{label}: headline {headline or 0:,.2f} vs {part} {total:,.2f}"))
+        if off:  # one line per page: its widest gap
+            bad.append(max(off))
+    if bad:
+        bad.sort(reverse=True)
+        raise HeadlineMismatchError(
+            f"{len(bad)} headline(s) off their breakdown by more than the limit; "
+            "largest: " + "; ".join(text for _, text in bad[:5])
+        )
+
+
 def _suppliers(con, flags: dict[str, dict], today: str) -> tuple[list[dict], dict[str, dict]]:
     """(index rows, {shard: {canonical_id: page payload}})."""
     cov_from, cov_to = _coverage(con)
     master = _rows(
         con,
         "SELECT canonical_id, canonical_name, parent_name, registration_count, "
-        "award_count AS document_count, total_value, department_count, "
+        "procurement_count AS document_count, procurement_value AS total_value, "
+        "procurement_department_count AS department_count, "
         "pct_noncompetitive_value, hq_city, hq_state, website FROM gold_supplier_master "
         "ORDER BY total_value DESC",
     )
+    # Left out of the headline and every breakdown, so shown beside them (as on department
+    # pages): class X is not procurement, class Q is a reviewed implausible value.
+    set_aside = {
+        (r["canonical_id"], r["award_class"]): r
+        for r in _rows(
+            con,
+            "SELECT canonical_id, award_class, COUNT(*) AS document_count, "
+            "SUM(grand_total) AS total_value FROM gold_document "
+            "WHERE award_class IN ('X', 'Q') GROUP BY 1, 2",
+        )
+    }
+
+    def aside(canonical_id: str, award_class: str) -> dict:
+        r = set_aside.get((canonical_id, award_class))
+        return {
+            "document_count": r["document_count"] if r else 0,
+            "total_value": _money(r["total_value"]) if r else 0.0,
+        }
+
     by_fy, depts, acq, recent = (defaultdict(list) for _ in range(4))
     for r in _rows(
         con,
@@ -875,6 +966,8 @@ def _suppliers(con, flags: dict[str, dict], today: str) -> tuple[list[dict], dic
                 "supplier_kind": _supplier_kind(cid),
                 "total_value": _money(m["total_value"]),
             },
+            "non_procurement": aside(cid, "X"),
+            "quarantined": aside(cid, "Q"),
             "spend_by_fiscal_year": by_fy[cid],
             "departments": depts[cid][:TOP_N],
             "departments_total_count": len(depts[cid]),
@@ -1662,6 +1755,12 @@ def export_app(
             "SELECT COUNT(*), SUM(grand_total), MIN(start_date), MAX(start_date), "
             "SUM(line_count > 0) FROM gold_document"
         ).fetchone()
+        set_aside = dict(
+            con.execute(
+                "SELECT award_class, SUM(grand_total) FROM gold_document "
+                "WHERE award_class IN ('X', 'Q') GROUP BY award_class"
+            )
+        )
     finally:
         con.close()
 
@@ -1700,13 +1799,14 @@ def export_app(
             "latest_start_date": cov[3],
             "documents_with_line_items": cov[4] or 0,
             # Interagency, subvention/local-assistance and lease agreements (award class X,
-            # SCM codes 016-020/027/038-039) plus reviewed pass-throughs, FY2021-22 onward:
-            # registered in SCPRS but not procurement. Explore leaves them out of its totals
-            # by default; other pages still include them and show this beside their totals.
-            "non_procurement_value": explore_cov["non_procurement_value"],
-            # Reviewed contracts whose registered value is implausible (class Q), FY2021-22
-            # onward: in no total until corrected (department pages list them).
-            "quarantined_value": explore_cov["quarantined_value"],
+            # SCM codes 016-020/027/038-039) plus reviewed pass-throughs: registered in SCPRS but
+            # not procurement, so in no other page's total (Explore can show them). Same span
+            # as total_value: total_value less this and quarantined_value is the overview's
+            # headline (check_headlines).
+            "non_procurement_value": _money(set_aside.get("X") or 0.0),
+            # Reviewed contracts whose registered value is implausible (class Q): in no
+            # total until corrected (department pages list them).
+            "quarantined_value": _money(set_aside.get("Q") or 0.0),
             "note": (
                 f"{len(loaded)} of {len(dept_index)} state departments loaded; contracts from "
                 "FY2021-22 (Public Utilities Commission from 2016). Values are contract value "
@@ -1727,6 +1827,7 @@ def export_app(
         "explore": {"beta": True, "contracts_listed_from": EXPLORE_LIST_MIN},
         "ask_url": None,  # the chat Space is private/frozen; the MVP ships without the Ask box
     }
+    check_headlines(dept_pages, sup_shards, overview, insight_pages, meta["coverage"])
 
     sizes = {}
     sizes["meta"] = _write(staging / "meta.json", meta, generated_at)

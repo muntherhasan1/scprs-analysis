@@ -497,6 +497,14 @@ def test_department_pages_use_procurement_totals_and_governed_shares(tmp_path, m
             ("BAD", 9e9, "Exempt by Law - Other (buyer must indicate law) - NON-COMPETITIVELY BID"),
         ],
     )
+    # An interagency agreement from before Explore's first year still counts as set aside.
+    con.execute(
+        "INSERT INTO purchases (business_unit, purchase_document, version, grand_total, "
+        "start_date, acquisition_type_sub_type, acquisition_method, supplier_id, supplier_name, "
+        "status, department_name) VALUES ('8660', 'OLDIA', '1', 500.0, '2019-08-01', "
+        "'NON-IT Services', 'Exempt by Law - Interagency Agreement - NON-COMPETITIVELY BID', "
+        "'S1', 'Acme', 'Active', 'PUC')"
+    )
     con.commit()
     con.close()
     warehouse.build_all(
@@ -521,13 +529,99 @@ def test_department_pages_use_procurement_totals_and_governed_shares(tmp_path, m
     assert page["total_value"] == 10_000
     assert page["competitive_share_pct"] == 1.5
     assert page["leveraged_share_pct"] == 40.0 and page["noncompetitive_share_pct"] == 58.5
-    assert page["non_procurement"] == {"document_count": 1, "total_value": 1_000_000.0}
+    assert page["non_procurement"] == {"document_count": 2, "total_value": 1_000_500.0}
     (bad,) = page["quarantined"]
     assert (bad["purchase_document"], bad["registered_value"]) == ("BAD", 9e9)
     assert bad["reason"].startswith("value quarantined")
     flags = {m["award_class"]: m["competitive_flag"] for m in page["acquisition_mix"]}
     assert flags == {"C": "Competitive", "L": "Leveraged", "N": "Non-Competitive"}
     assert sum(y["total_value"] for y in page["spend_by_fiscal_year"]) == 10_000
+
+    # The supplier header counts what its breakdowns count: Acme = A 150 + FR 850 + CM 4000,
+    # with the interagency agreement and the quarantined value beside it, not inside it.
+    acme = _load(out / "suppliers" / f"shard-{app_export._shard('S1')}.json")["suppliers"]["S1"]
+    assert acme["profile"]["total_value"] == 5_000 and acme["profile"]["document_count"] == 3
+    for part in ("acquisition_types", "departments", "spend_by_fiscal_year"):
+        assert sum(r["total_value"] for r in acme[part]) == 5_000
+    assert acme["non_procurement"] == {"document_count": 2, "total_value": 1_000_500.0}
+    assert acme["quarantined"] == {"document_count": 1, "total_value": 9e9}
+    index = {r["canonical_id"]: r for r in _load(out / "suppliers" / "index.json")["items"]}
+    assert index["S1"]["total_value"] == 5_000
+
+    # The About page's table subtracts to the overview's headline, every year included.
+    cov = _load(out / "meta.json")["coverage"]
+    assert (cov["non_procurement_value"], cov["quarantined_value"]) == (1_000_500.0, 9e9)
+    headline = _load(out / "insights" / "overview.json")["headline"]["total_value"]
+    assert cov["total_value"] - cov["non_procurement_value"] - cov["quarantined_value"] == headline
+
+
+@pytest.mark.parametrize("kind", ["departments", "suppliers"])
+def test_export_refuses_a_headline_off_its_breakdown(tmp_path, monkeypatch, kind):
+    """More than 1% off stops the export and leaves the published files untouched."""
+    out, _ = _build(tmp_path)
+    before = (out / "meta.json").read_bytes()
+    real = getattr(app_export, f"_{kind}")
+    factor = {"v": 1.02}
+
+    def skewed(*args):
+        index, pages = real(*args)
+        if kind == "departments":
+            pages["8660"]["total_value"] *= factor["v"]
+        else:
+            profile = pages[app_export._shard("S2")]["S2"]["profile"]
+            profile["total_value"] *= factor["v"]
+        return index, pages
+
+    monkeypatch.setattr(app_export, f"_{kind}", skewed)
+
+    def export():
+        app_export.export_app(
+            serve_path=tmp_path / "warehouse-serve.db",
+            app_dir=out,
+            wh_path=tmp_path / "warehouse.db",
+            today="2026-07-25",
+            log=lambda *a: None,
+        )
+
+    with pytest.raises(app_export.HeadlineMismatchError, match=kind[:-1]):
+        export()
+    assert (out / "meta.json").read_bytes() == before
+    factor["v"] = 1.005  # inside the tolerance
+    export()
+
+
+def test_headline_check_covers_the_site_totals():
+    """Overview, insight pages and the About page's coverage figures; and 1% of a statewide
+    total is not a pass, because the gap may never exceed $1M."""
+    total = 140e9
+    rows = [{"total_value": total}]
+
+    def run(headline=total, page=total, registered=370e9):
+        app_export.check_headlines(
+            {},
+            {},
+            {
+                "headline": {"total_value": headline},
+                "spend_by_fiscal_year": rows,
+                "acquisition_mix": rows,
+                "size_mix": rows,
+            },
+            {"size": {"10m-plus": {"total_value": page, "spend_by_fiscal_year": rows}}},
+            {
+                "total_value": registered,
+                "non_procurement_value": 205e9,
+                "quarantined_value": 25e9,
+            },
+        )
+
+    run()
+    for skew, where in (
+        ({"headline": total + 1.2e9}, "overview"),
+        ({"page": total + 1.2e9}, "size 10m-plus"),
+        ({"registered": 370e9 + 13.9e9}, "meta.json coverage"),
+    ):
+        with pytest.raises(app_export.HeadlineMismatchError, match=where):
+            run(**skew)
 
 
 def test_top_suppliers_carry_per_year_value_and_share(tmp_path):

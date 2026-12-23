@@ -150,7 +150,12 @@ to `dim_supplier` (a supplier defaults to being its own canonical entity), enabl
 - `gold_canonical_supplier_spend` — spend rolled up to the canonical vendor;
   `registration_count > 1` flags a deduplicated vendor.
 - `gold_supplier_master` — canonical vendor scorecard (deduped metrics + parent +
-  web firmographics, matched by canonical name).
+  web firmographics, matched by canonical name). `total_value` is everything registered;
+  `procurement_value` / `procurement_count` / `procurement_department_count` follow the
+  `gold_procurement` rule (no class X or Q). Error checks `supplier_headline_reconciles`
+  and `department_headline_reconciles` fail the build when a procurement headline is more
+  than 1% off the sum of its `gold_procurement` breakdowns (never more than $1M; gaps of $1
+  or less pass).
 
 Seed/curate the crosswalk with `python -m src.supplier_master suggest [--write]`
 (it proposes ids that share a normalized name, canonical = highest-spend id).
