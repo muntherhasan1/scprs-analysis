@@ -38,6 +38,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 from . import scprs
+from .public_bodies import is_public_body
+from .rebids import rebid_signals
 from .reconcile import load_fiscal_deferred
 from .warehouse import (
     CMAS_DB,
@@ -59,6 +61,9 @@ RECOMPETE_MIN_VALUE = 100_000.0
 # Left out of recompetes.json for now. Caltrans records whole construction
 # contracts as Encumbrance Only, so whether they belong is open (Contract Lens B7).
 FUNDING_RECORD = "Encumbrance Only"
+# Departments whose rebid signals (src/rebids.py) were checked by hand, 2026-12-30: the only
+# ones the rebid page lists. Add one after checking its largest contracts the same way.
+REBID_REVIEWED = ("2740", "3540", "5225")
 SHARDS = 100
 
 
@@ -71,12 +76,14 @@ _GOVERNMENT_ID = re.compile(r"^(DEPT|UNIV)\d+$")
 _PLACEHOLDER_ID = re.compile(r"^(\d+(CFD|SGP)|UNKNOWN)$")
 
 
-def _supplier_kind(canonical_id: str) -> str:
+def _supplier_kind(canonical_id: str, name: str | None) -> str:
+    """``government`` (a state department or campus, by id), ``placeholder``,
+    ``public_agency`` (a county, city, district or federal body, by name) or ``company``."""
     if _GOVERNMENT_ID.match(canonical_id):
         return "government"
     if _PLACEHOLDER_ID.match(canonical_id):
         return "placeholder"
-    return "company"
+    return "public_agency" if is_public_body(name) else "company"
 
 
 def _shard(canonical_id: str) -> str:
@@ -687,7 +694,7 @@ def _departments(
                 {
                     "canonical_id": s["canonical_id"],
                     "canonical_name": s["canonical_name"],
-                    "supplier_kind": _supplier_kind(s["canonical_id"]),
+                    "supplier_kind": _supplier_kind(s["canonical_id"], s["canonical_name"]),
                     "document_count": s["document_count"],
                     "total_value": _money(s["total_value"]),
                     "share_pct": round(100 * (s["total_value"] or 0) / total, 2) if total else None,
@@ -737,7 +744,35 @@ def _optional_column(con, column: str) -> str:
     return column if column in cols else "NULL"
 
 
-def _recompetes(con, flags: dict[str, dict], today: str) -> dict | None:
+def add_rebid_signals(
+    items: list[dict], contracts: list[dict], opps: list[dict], notes: list[dict]
+) -> None:
+    """Set ``rebid`` on every recompete item: src/rebids.py's reading for a reviewed
+    department, null for the rest."""
+    others = defaultdict(list)
+    for c in contracts:
+        others[c["business_unit"], c["canonical_id"]].append(c)
+    for i in items:
+        i["rebid"] = (
+            rebid_signals(i, others[i["business_unit"], i["canonical_id"]], opps, notes)
+            if i["business_unit"] in REBID_REVIEWED
+            else None
+        )
+
+
+def _rebid_contracts(con, title: str) -> list[dict]:
+    """Every procurement contract of a reviewed department that could be a follow-on."""
+    marks = ", ".join("?" * len(REBID_REVIEWED))
+    return _rows(
+        con,
+        "SELECT business_unit, purchase_document, canonical_id, acquisition_type, start_date, "  # noqa: S608 — fixed SQL
+        f"end_date, grand_total, {title} AS title FROM gold_procurement "
+        f"WHERE grand_total >= ? AND business_unit IN ({marks})",
+        (RECOMPETE_MIN_VALUE, *REBID_REVIEWED),
+    )
+
+
+def _recompetes(con, flags: dict[str, dict], today: str, opps: list[dict]) -> dict | None:
     """recompetes.json: contracts whose term ends within RECOMPETE_DAYS -- work an
     incumbent holds now that may come back out to bid.
 
@@ -759,10 +794,12 @@ def _recompetes(con, flags: dict[str, dict], today: str) -> dict | None:
         con,
         "SELECT business_unit, department_name, purchase_document, "  # noqa: S608 — fixed SQL
         f"{_optional_column(con, 'first_item_title')} AS title, canonical_id, canonical_name, "
-        f"acquisition_type, award_class, start_date, end_date, grand_total {base} "
+        f"acquisition_type, acquisition_method, award_class, start_date, end_date, "
+        f"grand_total {base} "
         "AND end_date BETWEEN ? AND ? ORDER BY end_date, grand_total DESC, purchase_document",
         (*params, today, window_to),
     )
+    methods = load_award_methods()
     items = [
         {
             "business_unit": r["business_unit"],
@@ -771,17 +808,21 @@ def _recompetes(con, flags: dict[str, dict], today: str) -> dict | None:
             "title": r["title"],
             "canonical_id": r["canonical_id"],
             "canonical_name": r["canonical_name"],
-            "supplier_kind": _supplier_kind(r["canonical_id"]),
+            "supplier_kind": _supplier_kind(r["canonical_id"], r["canonical_name"]),
             **flags[r["canonical_id"]],
             "acquisition_type": r["acquisition_type"],
             "award_class": r["award_class"],
+            "award_family": methods.get(r["acquisition_method"], {}).get("family"),
             "start_date": r["start_date"],
             "end_date": r["end_date"],
             "grand_total": _money(r["grand_total"]),
         }
         for r in rows
     ]
+    contracts = _rebid_contracts(con, _optional_column(con, "first_item_title"))
+    add_rebid_signals(items, contracts, opps, load_budget_notes())
     return {
+        "reviewed_departments": list(REBID_REVIEWED),
         "window_from": today,
         "window_to": window_to,
         "min_value": RECOMPETE_MIN_VALUE,
@@ -1093,7 +1134,7 @@ def _suppliers(con, flags: dict[str, dict], today: str) -> tuple[list[dict], dic
             {
                 "canonical_id": cid,
                 "canonical_name": m["canonical_name"],
-                "supplier_kind": _supplier_kind(cid),
+                "supplier_kind": _supplier_kind(cid, m["canonical_name"]),
                 "document_count": m["document_count"],
                 "total_value": _money(m["total_value"]),
                 "department_count": m["department_count"],
@@ -1104,7 +1145,7 @@ def _suppliers(con, flags: dict[str, dict], today: str) -> tuple[list[dict], dic
         shards[_shard(cid)][cid] = {
             "profile": {
                 **m,
-                "supplier_kind": _supplier_kind(cid),
+                "supplier_kind": _supplier_kind(cid, m["canonical_name"]),
                 "total_value": _money(m["total_value"]),
             },
             "non_procurement": aside(cid, "X"),
@@ -1328,6 +1369,7 @@ AWARD_CLASS_FLAG = {
     "Q": "Value quarantined",
     "U": "Other",
 }
+BUDGET_NOTES_CSV = REFERENCES / "budget_notes.csv"
 CONTRACT_FLAGS_CSV = REFERENCES / "contract_flags.csv"
 EXPLORE_LIST_MIN = 100_000.0  # contracts listed per department; smaller ones are counted only
 # Award classes from the State Contracting Manual code lists (SCM 14-01 competitive, 15-01
@@ -1343,6 +1385,21 @@ AWARD_CLASSES = {
     "Q": "Value quarantined",
     "U": "Unknown",
 }
+
+
+def load_budget_notes(path: Path = BUDGET_NOTES_CSV) -> list[dict]:
+    """Named budget items a contract title can be matched to (references/budget_notes.csv,
+    read by hand from the department's enacted budget page)."""
+    with path.open(newline="", encoding="utf-8") as fh:
+        return [
+            {
+                **r,
+                "amount": int(r["amount"]),
+                "page": int(r["page"]),
+                "phrases": r["phrases"].split("|"),
+            }
+            for r in csv.DictReader(fh)
+        ]
 
 
 def load_award_methods(path: Path = AWARD_METHODS_CSV) -> dict[str, dict]:
@@ -1710,7 +1767,7 @@ def _slices(
                 {
                     "canonical_id": s["canonical_id"],
                     "canonical_name": s["canonical_name"],
-                    "supplier_kind": _supplier_kind(s["canonical_id"]),
+                    "supplier_kind": _supplier_kind(s["canonical_id"], s["canonical_name"]),
                     "document_count": s["document_count"],
                     "total_value": _money(s["total_value"]),
                     "share_pct": round(100 * (s["total_value"] or 0) / total, 2) if total else None,
@@ -1913,7 +1970,7 @@ def export_app(
         flags = _supplier_flags(con, today)
         dept_index, dept_pages = _departments(con, opps, flags, load_aliases(), today)
         sup_index, sup_shards = _suppliers(con, flags, today)
-        recompetes = _recompetes(con, flags, today)
+        recompetes = _recompetes(con, flags, today, opps)
         overview, insight_pages, search = _insights(
             con, flags, dept_index, sup_index, opps, today, categories
         )
