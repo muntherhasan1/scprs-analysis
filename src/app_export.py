@@ -173,14 +173,33 @@ def _optional_scalar(db: Path, sql: str):
         con.close()
 
 
-def _hhi(values: list[float]) -> tuple[int, float, float]:
-    """(supplier_count, HHI 0-10000, top supplier % 0-100) over positive values."""
+def _hhi(values: list[float]) -> tuple[float | None, float | None]:
+    """(HHI 0-10000, top supplier % 0-100) over the positive values: a $0 or net-credit
+    supplier has no share. (None, None) when no value is positive."""
     vals = [v for v in values if v and v > 0]
     total = sum(vals)
     if not total:
-        return 0, 0.0, 0.0
+        return None, None
     shares = [v / total for v in vals]
-    return len(vals), round(sum(s * s for s in shares) * 10000, 0), round(100 * max(shares), 1)
+    return round(sum(s * s for s in shares) * 10000, 0), round(100 * max(shares), 1)
+
+
+def _undated(con, key: str) -> dict[str, dict]:
+    """{key: count and value} of the procurement contracts with no start date. They have no
+    fiscal year, so each page states them beside its year breakdown. ``key`` is a column name
+    from this module."""
+    return {
+        r["k"]: {"document_count": r["n"], "total_value": _money(r["v"]) or 0.0}
+        for r in _rows(
+            con,
+            f"SELECT {key} AS k, COUNT(*) AS n, SUM(grand_total) AS v FROM gold_procurement "  # noqa: S608 — internal column name
+            "WHERE fiscal_year IS NULL GROUP BY 1",
+        )
+    }
+
+
+def _none_undated() -> dict:
+    return {"document_count": 0, "total_value": 0.0}
 
 
 def _eprocure_url(business_unit: str | None, event_id: str | None) -> str | None:
@@ -542,6 +561,7 @@ def _departments(
         "WHERE fiscal_year IS NOT NULL GROUP BY business_unit, fiscal_year ORDER BY fiscal_year",
     ):
         by_fy[r["business_unit"]].append(r)
+    undated = _undated(con, "business_unit")
     mix = defaultdict(list)
     for r in _rows(
         con,
@@ -654,6 +674,7 @@ def _departments(
                 }
                 for r in by_fy[bu]
             ]
+            page["undated"] = undated.get(bu, _none_undated())
             page["acquisition_mix"] = [
                 {
                     **{k: m[k] for k in ("acquisition_type", "award_class", "document_count")},
@@ -675,25 +696,27 @@ def _departments(
                 for s in sup[bu][:TOP_N]
             ]
             page["top_suppliers_total_count"] = len(sup[bu])
+            # Every supplier of the type counts, net credits included, so the values add up
+            # to the acquisition mix; only the shares need a positive value (_hhi).
             conc = []
             for acq, vals in market[bu].items():
-                n, hhi, top = _hhi(vals)
-                if n:
-                    conc.append(
-                        {
-                            "acquisition_type": acq,
-                            "supplier_count": n,
-                            "hhi": hhi,
-                            "top_supplier_pct": top,
-                            "market_value": _money(sum(v for v in vals if v and v > 0)),
-                        }
-                    )
+                hhi, top = _hhi(vals)
+                conc.append(
+                    {
+                        "acquisition_type": acq,
+                        "supplier_count": len(vals),
+                        "hhi": hhi,
+                        "top_supplier_pct": top,
+                        "market_value": _money(sum(v or 0 for v in vals)),
+                    }
+                )
             page["market_concentration"] = sorted(conc, key=lambda c: -c["market_value"])
         else:
             for k in (
                 "supplier_count",
                 "competitive_share_pct",
                 "spend_by_fiscal_year",
+                "undated",
                 "acquisition_mix",
                 "top_suppliers",
                 "top_suppliers_total_count",
@@ -833,6 +856,8 @@ def check_headlines(
         off = []
         for part in parts:
             total = sum(r["total_value"] or 0 for r in page[part])
+            if part == "spend_by_fiscal_year":
+                total += page["undated"]["total_value"]
             gap = abs((headline or 0) - total)
             if gap > headline_limit(total):
                 off.append((gap, f"{label}: headline {headline or 0:,.2f} vs {part} {total:,.2f}"))
@@ -843,6 +868,121 @@ def check_headlines(
         raise HeadlineMismatchError(
             f"{len(bad)} headline(s) off their breakdown by more than the limit; "
             "largest: " + "; ".join(text for _, text in bad[:5])
+        )
+
+
+def check_counts(
+    dept_pages: dict[str, dict],
+    sup_shards: dict[str, dict],
+    overview: dict,
+    insight_pages: dict[str, dict[str, dict]],
+    coverage: dict,
+    cube: dict,
+) -> None:
+    """Raise if a figure shown on two pages differs between them, or a page's contract count is
+    off its own breakdown.
+
+    `check_headlines` compares dollars within one page and allows for rounding. Counts have
+    none, so here they match exactly, and values that come from the same contracts match
+    to $1."""
+    bad = []
+
+    def same(label: str, a, b, tolerance: float = 0) -> None:
+        a, b = a or 0, b or 0
+        if abs(a - b) > tolerance:
+            bad.append(f"{label}: {a:,} vs {b:,}")
+
+    def counts(label: str, count: int, page: dict, parts: tuple[str, ...]) -> None:
+        for part in parts:
+            n = sum(r["document_count"] for r in page[part])
+            if part == "spend_by_fiscal_year":
+                n += page["undated"]["document_count"]
+            same(f"{label}: contracts vs {part}", count, n)
+
+    head = overview["headline"]
+    counts(
+        "overview",
+        head["documents"],
+        overview,
+        ("spend_by_fiscal_year", "acquisition_mix", "size_mix"),
+    )
+    same("About vs overview: contracts", coverage["procurement_documents"], head["documents"])
+    same(
+        "About: contracts by inclusion",
+        coverage["documents"],
+        coverage["procurement_documents"]
+        + coverage["non_procurement_documents"]
+        + coverage["quarantined_documents"],
+    )
+    with_contracts = sum(
+        p["profile"]["supplier_kind"] == "company" and p["profile"]["document_count"] > 0
+        for shard in sup_shards.values()
+        for p in shard.values()
+    )
+    same("overview: companies vs supplier pages", head["company_count"], with_contracts)
+
+    for vector, by_key in insight_pages.items():
+        for key, p in by_key.items():
+            label = f"{vector} {key}"
+            parts = ("spend_by_fiscal_year", "acquisition_mix", "size_mix")
+            counts(label, p["document_count"], p, tuple(k for k in parts if k in p))
+            same(
+                f"{label}: suppliers",
+                p["concentration"]["supplier_count"],
+                p["top_suppliers_total_count"],
+            )
+    for shard in sup_shards.values():
+        for cid, p in shard.items():
+            counts(
+                f"supplier {cid}",
+                p["profile"]["document_count"],
+                p,
+                ("spend_by_fiscal_year", "acquisition_types"),
+            )
+
+    # Explore's default view (class X left out), by department and year and by size.
+    dims, col = cube["dimensions"], cube["columns"]
+    by_year, by_size = (defaultdict(lambda: [0, 0.0]) for _ in range(2))
+    for fy, dept, size, fam, n, v in zip(
+        *(col[k] for k in ("fiscal_year", "department", "size", "family", "count", "value")),
+        strict=True,
+    ):
+        if dims["family"][fam]["award_class"] == "X":
+            continue
+        bu, year = dims["department"][dept]["business_unit"], dims["fiscal_year"][fy]["value"]
+        for cell in (by_year[bu, year], by_size[dims["size"][size]["key"]]):
+            cell[0] += n
+            cell[1] += v
+    for row in overview["size_mix"]:
+        n, v = by_size[row["key"]]
+        same(f"Explore size {row['key']}: contracts", n, row["document_count"])
+        same(f"Explore size {row['key']}: value", v, row["total_value"], 1)
+
+    for bu, p in dept_pages.items():
+        if not p["loaded"]:
+            continue
+        label = f"department {bu}"
+        counts(label, p["document_count"], p, ("spend_by_fiscal_year", "acquisition_mix"))
+        same(f"{label}: suppliers", p["supplier_count"], p["top_suppliers_total_count"])
+        by_type = defaultdict(float)
+        for m in p["acquisition_mix"]:
+            by_type[m["acquisition_type"]] += m["total_value"] or 0
+        for m in p["market_concentration"]:
+            acq = m["acquisition_type"]
+            value = by_type.pop(acq, 0)
+            same(f"{label}: {acq} concentration", m["market_value"], value, 1)
+        for acq in by_type:
+            bad.append(f"{label}: {acq} has no concentration row")
+        years = [(y["fiscal_year"], y) for y in p["spend_by_fiscal_year"]]
+        for year, row in (*years, (None, p["undated"])):
+            n, v = by_year.pop((bu, year), (0, 0.0))
+            same(f"Explore {bu} {year or 'undated'}: contracts", n, row["document_count"])
+            same(f"Explore {bu} {year or 'undated'}: value", v, row["total_value"], 1)
+    for (bu, year), (n, _v) in by_year.items():
+        same(f"Explore {bu} {year}: contracts not on the department page", n, 0)
+    if bad:
+        raise HeadlineMismatchError(
+            f"{len(bad)} figure(s) differ between pages: " + "; ".join(bad[:8])
         )
 
 
@@ -876,6 +1016,7 @@ def _suppliers(con, flags: dict[str, dict], today: str) -> tuple[list[dict], dic
             "total_value": _money(r["total_value"]) if r else 0.0,
         }
 
+    undated = _undated(con, "canonical_id")
     by_fy, depts, acq, recent = (defaultdict(list) for _ in range(4))
     for r in _rows(
         con,
@@ -969,6 +1110,7 @@ def _suppliers(con, flags: dict[str, dict], today: str) -> tuple[list[dict], dic
             "non_procurement": aside(cid, "X"),
             "quarantined": aside(cid, "Q"),
             "spend_by_fiscal_year": by_fy[cid],
+            "undated": undated.get(cid, _none_undated()),
             "departments": depts[cid][:TOP_N],
             "departments_total_count": len(depts[cid]),
             "acquisition_types": acq[cid],
@@ -1004,7 +1146,8 @@ def _suppliers(con, flags: dict[str, dict], today: str) -> tuple[list[dict], dic
 # "line_items") and the UI must say so.
 
 # (key, label, lower bound inclusive, upper bound exclusive). grand_total <= 0
-# (credits, adjustments) gets its own bucket so it doesn't read as a small buy.
+# (credits, adjustments) gets its own bucket so it doesn't read as a small buy; so does a
+# contract with no value recorded, which adds $0 to every total.
 SIZE_BUCKETS = (
     ("adjustment", "$0 or adjustment", None, 0.0),
     ("under-10k", "Under $10K", 0.0, 10_000.0),  # exclusive of 0 (see _size_bucket)
@@ -1138,9 +1281,7 @@ def _slug(text: str) -> str:
 
 
 def _size_bucket(v) -> str | None:
-    if v is None:
-        return None
-    if v <= 0:
+    if v is None or v <= 0:
         return SIZE_BUCKETS[0][0]  # $0 contracts and credits, not "small buys"
     for key, _label, lo, hi in SIZE_BUCKETS:
         if (lo is None or v >= lo) and (hi is None or v < hi):
@@ -1188,7 +1329,6 @@ AWARD_CLASS_FLAG = {
     "U": "Other",
 }
 CONTRACT_FLAGS_CSV = REFERENCES / "contract_flags.csv"
-EXPLORE_FROM_FY = 2022  # FY2021-22: every loaded department is complete from here
 EXPLORE_LIST_MIN = 100_000.0  # contracts listed per department; smaller ones are counted only
 # Award classes from the State Contracting Manual code lists (SCM 14-01 competitive, 15-01
 # non-competitive, 16-01 leveraged). X is not procurement and is excluded from Explore's totals
@@ -1256,6 +1396,27 @@ def payments_coverage(value_by_bu: dict[str, float], deferred: dict[str, dict]) 
     }
 
 
+def history_note(first_fy_by_department: dict[str, int]) -> str:
+    """Where contract history starts: the usual first fiscal year, then the departments that
+    start in another one."""
+    if not first_fy_by_department:
+        return "no contracts with a start date"
+
+    def label(fy: int) -> str:
+        return f"FY{fy - 1}-{str(fy)[2:]}"
+
+    usual = Counter(first_fy_by_department.values()).most_common(1)[0][0]
+    others = defaultdict(list)
+    for name, fy in first_fy_by_department.items():
+        if fy != usual:
+            others[fy].append(name)
+    note = f"contracts from {label(usual)}"
+    if others:
+        parts = (f"{', '.join(sorted(others[fy]))} from {label(fy)}" for fy in sorted(others))
+        note += f" ({'; '.join(parts)})"
+    return note
+
+
 def _explore(con, dept_index: list[dict], methods: dict, flags: dict) -> tuple[dict, dict, dict]:
     """explore/cube.json + explore/contracts/{bu}.json for the Explore page (beta).
 
@@ -1264,6 +1425,8 @@ def _explore(con, dept_index: list[dict], methods: dict, flags: dict) -> tuple[d
     without loading 1.7M contracts. The family's class rides in `families`, and the page
     excludes class X (not procurement) from totals by default. Contracts of EXPLORE_LIST_MIN
     or more are listed per department, loaded only when that department is in view.
+    Every loaded year is in it, as on the other pages; contracts with no start date sit under
+    a last fiscal year whose ``value`` is null.
     Returns (cube, contracts by business unit, coverage figures)."""
     title = _optional_column(con, "first_item_title")
     families: list[dict] = []
@@ -1282,7 +1445,7 @@ def _explore(con, dept_index: list[dict], methods: dict, flags: dict) -> tuple[d
     bu_idx = {bu: i for i, bu in enumerate(bus)}
     acq_keys = list(ACQUISITION_LABELS)
     size_keys = [k for k, *_ in SIZE_BUCKETS]
-    years: list[int] = []
+    seen_years: set[int | None] = set()
     cells: dict[tuple, list] = {}
     contracts: dict[str, list] = defaultdict(list)
     unmapped = 0
@@ -1291,16 +1454,14 @@ def _explore(con, dept_index: list[dict], methods: dict, flags: dict) -> tuple[d
     sql = (
         "SELECT business_unit, purchase_document, canonical_id, canonical_name, acquisition_type, "  # noqa: S608
         f"acquisition_method, fiscal_year, start_date, grand_total, status, line_count, {title} "
-        "FROM gold_document WHERE fiscal_year >= ?"
+        "FROM gold_document"
     )
-    for bu, doc, cid, cname, acq, meth, fy, start, total, status, lines, ttl in con.execute(
-        sql, (EXPLORE_FROM_FY,)
-    ):
+    for bu, doc, cid, cname, acq, meth, fy, start, total, status, lines, ttl in con.execute(sql):
         if bu not in bu_idx:
             continue
         m = methods.get(meth)
         if m is None:
-            unmapped += 1
+            unmapped += bool(meth)  # none recorded is not a method we failed to map
             m = {"family": "Unknown", "award_class": "U", "scm_code": ""}
         cls = m["award_class"]
         flag = flags.get((bu, doc))
@@ -1313,14 +1474,13 @@ def _explore(con, dept_index: list[dict], methods: dict, flags: dict) -> tuple[d
             continue
         if cls == "X":
             excluded_value += max(total or 0, 0)
-        if fy not in years:
-            years.append(fy)
+        seen_years.add(fy)
         a = _base_acquisition(acq)
         key = (
             fy,
             bu_idx[bu],
             acq_keys.index(a) if a in acq_keys else acq_keys.index("Unknown"),
-            size_keys.index(_size_bucket(total) or size_keys[0]),
+            size_keys.index(_size_bucket(total)),
             fam,
         )
         cell = cells.setdefault(key, [0, 0.0])
@@ -1346,11 +1506,15 @@ def _explore(con, dept_index: list[dict], methods: dict, flags: dict) -> tuple[d
                     "flag": {"flag": flag["flag"], "note": flag["note"]} if flag else None,
                 }
             )
-    years.sort()
-    rows = sorted(cells.items())
+    years = sorted(seen_years, key=lambda y: (y is None, y))
+    year_idx = {y: i for i, y in enumerate(years)}
+    rows = sorted(((year_idx[k[0]], *k[1:]), c) for k, c in cells.items())
     cube = {
         "dimensions": {
-            "fiscal_year": [{"value": y, "label": f"FY{y - 1}-{str(y)[2:]}"} for y in years],
+            "fiscal_year": [
+                {"value": y, "label": f"FY{y - 1}-{str(y)[2:]}" if y else "No start date"}
+                for y in years
+            ],
             "department": [{"business_unit": bu, "department_name": dept_name[bu]} for bu in bus],
             "acquisition_type": [{"key": k, "label": ACQUISITION_LABELS[k]} for k in acq_keys],
             "size": [{"key": k, "label": label} for k, label, *_ in SIZE_BUCKETS],
@@ -1359,7 +1523,7 @@ def _explore(con, dept_index: list[dict], methods: dict, flags: dict) -> tuple[d
         "award_classes": AWARD_CLASSES,
         # Columnar: index i of each array is one cube row; value in dollars.
         "columns": {
-            "fiscal_year": [years.index(k[0]) for k, _ in rows],
+            "fiscal_year": [k[0] for k, _ in rows],
             "department": [k[1] for k, _ in rows],
             "acquisition_type": [k[2] for k, _ in rows],
             "size": [k[3] for k, _ in rows],
@@ -1429,6 +1593,10 @@ _Q_BY_FY = (
     "COUNT(DISTINCT business_unit) AS department_count FROM temp.{t} "
     "WHERE k IS NOT NULL AND fiscal_year IS NOT NULL GROUP BY 1, 2 ORDER BY 2"
 )
+_Q_UNDATED = (
+    "SELECT k, {docs}, SUM(v) AS v FROM temp.{t} "
+    "WHERE k IS NOT NULL AND fiscal_year IS NULL GROUP BY 1"
+)
 _Q_SUPPLIER_FY = (
     "SELECT k, canonical_id, fiscal_year, SUM(v) AS total_value FROM temp.{t} "
     "WHERE k IS NOT NULL AND fiscal_year IS NOT NULL GROUP BY 1, 2, 3 ORDER BY 3"
@@ -1480,6 +1648,10 @@ def _slices(
                 "partial": _fy_partial(r["fiscal_year"], *cov, today),
             }
         )
+    undated = {
+        r["k"]: {"document_count": r["document_count"], "total_value": _money(r["v"]) or 0.0}
+        for r in q(_Q_UNDATED)
+    }
     for r in q(_Q_DEPTS):
         depts[r.pop("k")].append(r)
     for r in q(_Q_SUPPLIERS):
@@ -1514,7 +1686,7 @@ def _slices(
     pages = {}
     for k, h in head.items():
         total = h["total_value"] or 0
-        n, hhi, top = _hhi([s["total_value"] for s in sups[k]])
+        hhi, top = _hhi([s["total_value"] for s in sups[k]])
         pages[k] = {
             "key": k,
             "document_count": h["document_count"],
@@ -1522,6 +1694,7 @@ def _slices(
             "total_value": _money(total),
             "share_of_total_pct": round(100 * total / grand, 1) if grand else None,
             "spend_by_fiscal_year": by_fy[k],
+            "undated": undated.get(k, _none_undated()),
             "top_departments": [
                 {
                     "business_unit": d["business_unit"],
@@ -1547,7 +1720,7 @@ def _slices(
                 for s in sups[k][:TOP_N]
             ],
             "top_suppliers_total_count": len(sups[k]),
-            "concentration": {"supplier_count": n, "hhi": hhi, "top_supplier_pct": top},
+            "concentration": {"supplier_count": len(sups[k]), "hhi": hhi, "top_supplier_pct": top},
             "_cross": cross[k],
         }
     return pages
@@ -1633,7 +1806,12 @@ def _insights(con, flags, dept_index, sup_index, opps, today, categories):
         "WHERE fiscal_year IS NOT NULL GROUP BY 1 ORDER BY 1",
     )
     week = (date.fromisoformat(today) + timedelta(days=7)).isoformat()
-    companies = [s for s in sup_index if s["supplier_kind"] == "company"]
+    # With a procurement contract: a company whose only registrations are set aside (class X
+    # or Q) keeps its supplier page but is not counted.
+    companies = [
+        s for s in sup_index if s["supplier_kind"] == "company" and s["document_count"] > 0
+    ]
+    undated = _undated(con, "NULL").get(None, _none_undated())
     overview = {
         "headline": {
             "documents": sum(d["document_count"] or 0 for d in dept_index),
@@ -1660,6 +1838,7 @@ def _insights(con, flags, dept_index, sup_index, opps, today, categories):
             }
             for r in fy
         ],
+        "undated": undated,
         "top_departments": [
             {k: d[k] for k in ("business_unit", "department_name", "document_count", "total_value")}
             for d in dept_index[:10]
@@ -1745,9 +1924,7 @@ def export_app(
         value_by_bu = {
             bu: v or 0.0
             for bu, v in con.execute(
-                "SELECT business_unit, SUM(grand_total) FROM gold_document "
-                "WHERE fiscal_year >= ? GROUP BY business_unit",
-                (EXPLORE_FROM_FY,),
+                "SELECT business_unit, SUM(grand_total) FROM gold_document GROUP BY business_unit"
             )
         }
         pay_cov = payments_coverage(value_by_bu, load_fiscal_deferred())
@@ -1755,15 +1932,22 @@ def export_app(
             "SELECT COUNT(*), SUM(grand_total), MIN(start_date), MAX(start_date), "
             "SUM(line_count > 0) FROM gold_document"
         ).fetchone()
-        set_aside = dict(
-            con.execute(
-                "SELECT award_class, SUM(grand_total) FROM gold_document "
+        set_aside = {
+            cls: (n, _money(v) or 0.0)
+            for cls, n, v in con.execute(
+                "SELECT award_class, COUNT(*), SUM(grand_total) FROM gold_document "
                 "WHERE award_class IN ('X', 'Q') GROUP BY award_class"
             )
-        )
+        }
     finally:
         con.close()
 
+    non_procurement, quarantined = (set_aside.get(c, (0, 0.0)) for c in ("X", "Q"))
+    first_fy = {
+        p["department_name"]: p["spend_by_fiscal_year"][0]["fiscal_year"]
+        for p in dept_pages.values()
+        if p["loaded"] and p["spend_by_fiscal_year"]
+    }
     batch = _optional_scalar(
         wh_path,
         "SELECT batch_id || '|' || finished_at FROM dw_batch WHERE status = 'ok' "
@@ -1793,7 +1977,13 @@ def export_app(
         "coverage": {
             "departments_loaded": len(loaded),
             "departments_total": len(dept_index),
+            # Everything registered; the three below split it the way the values split
+            # total_value, and the first is the overview's contract count (check_counts).
             "documents": cov[0],
+            "procurement_value": overview["headline"]["total_value"],
+            "procurement_documents": cov[0] - non_procurement[0] - quarantined[0],
+            "non_procurement_documents": non_procurement[0],
+            "quarantined_documents": quarantined[0],
             "total_value": _money(cov[1]),
             "earliest_start_date": cov[2],
             "latest_start_date": cov[3],
@@ -1803,13 +1993,13 @@ def export_app(
             # not procurement, so in no other page's total (Explore can show them). Same span
             # as total_value: total_value less this and quarantined_value is the overview's
             # headline (check_headlines).
-            "non_procurement_value": _money(set_aside.get("X") or 0.0),
+            "non_procurement_value": non_procurement[1],
             # Reviewed contracts whose registered value is implausible (class Q): in no
             # total until corrected (department pages list them).
-            "quarantined_value": _money(set_aside.get("Q") or 0.0),
+            "quarantined_value": quarantined[1],
             "note": (
-                f"{len(loaded)} of {len(dept_index)} state departments loaded; contracts from "
-                "FY2021-22 (Public Utilities Commission from 2016). Values are contract value "
+                f"{len(loaded)} of {len(dept_index)} state departments loaded; "
+                f"{history_note(first_fy)}. Values are contract value "
                 "as registered in SCPRS, not payments. "
                 f"Payments can be checked against Open FI$Cal for "
                 f"{pay_cov['departments_checkable']} of {pay_cov['departments_loaded']} "
@@ -1828,6 +2018,7 @@ def export_app(
         "ask_url": None,  # the chat Space is private/frozen; the MVP ships without the Ask box
     }
     check_headlines(dept_pages, sup_shards, overview, insight_pages, meta["coverage"])
+    check_counts(dept_pages, sup_shards, overview, insight_pages, meta["coverage"], explore)
 
     sizes = {}
     sizes["meta"] = _write(staging / "meta.json", meta, generated_at)
