@@ -296,6 +296,15 @@ def _work_type(description: str | None) -> str | None:
     return _unspsc_label(parts[1] if len(parts) > 1 else parts[0])
 
 
+_CLOCK = re.compile(r"\b(1[0-2]|0?[1-9]):([0-5]\d)\s*([AP])M\b", re.IGNORECASE)
+
+
+def _closing_time(raw: str | None) -> str | None:
+    """'01/15/2025 5:00PM PST' -> '5:00 PM' (Pacific); None when it has no hour."""
+    m = _CLOCK.search(raw or "")
+    return f"{int(m.group(1))}:{m.group(2)} {m.group(3).upper()}M" if m else None
+
+
 def _has_columns(con, table: str, cols: tuple[str, ...]) -> bool:
     have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}  # noqa: S608 - internal name
     return set(cols) <= have
@@ -341,6 +350,8 @@ def _opportunities(
     null / empty for a bid not read yet (``details_read`` is false)."""
     detail = _has_columns(con, "gold_eprocure_posted_opportunity", _DETAIL_OPP_COLUMNS)
     extra = (", " + ", ".join(_DETAIL_OPP_COLUMNS)) if detail else ""
+    if _has_columns(con, "gold_eprocure_posted_opportunity", ("bid_close_raw",)):
+        extra += ", bid_close_raw"
     rows = _rows(
         con,
         "SELECT event_id, event_name, department_name, business_unit, bid_close_date, "  # noqa: S608 - fixed column choice
@@ -367,6 +378,7 @@ def _opportunities(
                 "business_unit": r["business_unit"],
                 "department_loaded": r["business_unit"] in loaded,
                 "bid_close_date": r["bid_close_date"],
+                "bid_close_time": _closing_time(r.get("bid_close_raw")),
                 "sb_only": bool(r["sb_only"]),
                 "dvbe_only": bool(r["dvbe_only"]),
                 # Set aside for SB *or* DVBE bidders ("SB/DVBE ONLY") — neither flag above.
@@ -1486,6 +1498,7 @@ def _explore(con, dept_index: list[dict], methods: dict, flags: dict) -> tuple[d
     a last fiscal year whose ``value`` is null.
     Returns (cube, contracts by business unit, coverage figures)."""
     title = _optional_column(con, "first_item_title")
+    end_column = _optional_column(con, "end_date")
     families: list[dict] = []
     fam_idx: dict[str, int] = {}
 
@@ -1510,10 +1523,12 @@ def _explore(con, dept_index: list[dict], methods: dict, flags: dict) -> tuple[d
     quarantined_value = 0.0
     sql = (
         "SELECT business_unit, purchase_document, canonical_id, canonical_name, acquisition_type, "  # noqa: S608
-        f"acquisition_method, fiscal_year, start_date, grand_total, status, line_count, {title} "
-        "FROM gold_document"
+        f"acquisition_method, fiscal_year, start_date, grand_total, status, line_count, {title}, "
+        f"{end_column} FROM gold_document"
     )
-    for bu, doc, cid, cname, acq, meth, fy, start, total, status, lines, ttl in con.execute(sql):
+    for bu, doc, cid, cname, acq, meth, fy, start, total, status, lines, ttl, end in con.execute(
+        sql
+    ):
         if bu not in bu_idx:
             continue
         m = methods.get(meth)
@@ -1553,6 +1568,8 @@ def _explore(con, dept_index: list[dict], methods: dict, flags: dict) -> tuple[d
                     "shard": _shard(cid) if cid else None,
                     "value": _money(total),
                     "start_date": start,
+                    # Left out when the serve DB has no end dates, so null means none listed.
+                    **({} if end_column == "NULL" else {"end_date": end}),
                     "fiscal_year": fy,
                     "acquisition_type": a,
                     "award_method": meth,

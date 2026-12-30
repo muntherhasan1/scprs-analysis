@@ -413,8 +413,8 @@ def _ingest_eprocure(con: sqlite3.Connection, eprocure_db: Path, batch: str, ts:
 
 # eProcure events side input: columns copied 1:1 from eprocure.db's events table
 # (already snake_case; written by src/eprocure.py extract-events). The raw display
-# strings (published_raw/end_raw) and per-slice lineage stay in eprocure.db — the
-# warehouse needs only the parsed facts. No supplier key exists on events, so this
+# string published_raw and per-slice lineage stay in eprocure.db; end_raw comes along
+# because it alone carries the closing hour ("01/15/2025 5:00PM PST"). No supplier key exists on events, so this
 # table is NOT in _SIDE_INPUT_TABLES; the department name is the only join handle.
 _EPROCURE_EVENT_COLUMNS = {
     "event_id": "TEXT",
@@ -427,6 +427,7 @@ _EPROCURE_EVENT_COLUMNS = {
     "dvbe_only": "INTEGER",
     "search_status": "TEXT",
     "search_year": "INTEGER",
+    "end_raw": "TEXT",
 }
 # Set-aside flags are re-derived from event_name at ingest (eprocure.set_aside_flags)
 # rather than trusted from the store, so a classifier fix reaches every stored row
@@ -1710,7 +1711,8 @@ def _build_marts(con):
                    e.sb_only, e.dvbe_only, e.search_status, e.search_year, e.sb_or_dvbe,
                    CASE WHEN det.business_unit IS NOT NULL THEN 'eprocure'
                         WHEN d.business_unit IS NOT NULL THEN 'name' END
-                        AS business_unit_source
+                        AS business_unit_source,
+                   e.end_raw
             FROM ev e
             LEFT JOIN dept d ON d.dept_norm = UPPER(TRIM(e.department_name))
             LEFT JOIN bronze_eprocure_event_details det
@@ -1726,6 +1728,7 @@ def _build_marts(con):
         # is_information_request ("Request For Information / RFx": not a bid),
         # the pre-bid conference (prebid_mandatory 1/0, NULL when N/A) and the
         # description. Codes, licenses and counties are in the child marts below.
+        # bid_close_raw is the grid's own closing text, the only place with the hour.
         "gold_eprocure_posted_opportunity": """
             SELECT e.event_id, e.event_name, e.department_name, e.business_unit,
                    e.end_date AS bid_close_date, e.sb_only, e.dvbe_only, e.sb_or_dvbe,
@@ -1735,7 +1738,8 @@ def _build_marts(con):
                         ELSE 0 END AS is_information_request,
                    det.prebid_mandatory, det.prebid_date, det.prebid_time,
                    det.prebid_location, det.prebid_comments, det.description,
-                   det.fetched_at AS details_read_at
+                   det.fetched_at AS details_read_at,
+                   e.end_raw AS bid_close_raw
             FROM gold_eprocure_event e
             LEFT JOIN bronze_eprocure_event_details det
                    ON det.department_name = e.department_name AND det.event_id = e.event_id
