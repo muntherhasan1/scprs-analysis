@@ -750,12 +750,13 @@ def _seed_eprocure(path, certs, events=None):
         )
         for eid, name, dept, pub, end, status, sb, dvbe, sstatus, syear in events:
             con.execute(
-                "INSERT INTO events VALUES (?, ?, ?, '', ?, '', ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO events VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     eid,
                     name,
                     dept,
                     pub,
+                    f"{end} 5:00PM PST",
                     end,
                     status,
                     sb,
@@ -957,8 +958,9 @@ def test_eprocure_events_fold(tmp_path):
         ).fetchall() == [(None, 0)]
         # live opportunities: only the Posted survivor
         assert con.execute(
-            "SELECT event_id, bid_close_date, sb_only FROM gold_eprocure_posted_opportunity"
-        ).fetchall() == [("26-001", "2026-08-01", 1)]
+            "SELECT event_id, bid_close_date, bid_close_raw, sb_only "
+            "FROM gold_eprocure_posted_opportunity"
+        ).fetchall() == [("26-001", "2026-08-01", "2026-08-01 5:00PM PST", 1)]
         # demand: per department x bid-close year, set-aside counts are a floor
         demand = {
             (r[0], r[1]): r[2:]

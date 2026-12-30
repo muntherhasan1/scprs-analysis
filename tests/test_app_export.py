@@ -981,6 +981,12 @@ def test_recompetes_list_active_contracts_ending_within_a_year(tmp_path):
         for p in _load(f)["suppliers"].values()
         if p["profile"]["canonical_name"].upper().startswith("ACME")
     )
+    listed = [
+        c
+        for path in (out / "explore" / "contracts").glob("*.json")
+        for c in json.loads(path.read_text(encoding="utf-8"))["items"]
+    ]
+    assert {c["end_date"] for c in listed} >= {"2026-08-01", None}
     recent = {c["purchase_document"]: c["end_date"] for c in acme["recent_contracts"]}
     assert recent["R2"] == "2026-08-01" and recent["R8"] is None
 
@@ -1232,3 +1238,22 @@ def test_bid_text_has_lost_punctuation_restored(tmp_path):
         next(o for o in page if o["event_id"] == "26-001")["event_name"]
         == "Rate Case \u2013 Support"
     )
+
+
+def test_a_bid_carries_the_hour_it_closes(tmp_path):
+    """The grid's closing text ("... 5:00PM PST") is the only place with the hour."""
+    out, _ = _build(
+        tmp_path,
+        eprocure_sql=[
+            (
+                "UPDATE events SET end_raw = ? WHERE event_id = ?",
+                [("08/01/2026 5:00PM PDT", "26-001")],
+            )
+        ],
+    )
+    bids = {o["event_id"]: o for o in _load(out / "opportunities.json")["items"]}
+    assert bids.pop("26-001")["bid_close_time"] == "5:00 PM"
+    assert app_export._closing_time("01/15/2025 12:30 pm PST") == "12:30 PM"
+    assert app_export._closing_time("01/15/2025") is None
+    assert app_export._closing_time("13:75PM") is None
+    assert app_export._closing_time(None) is None
