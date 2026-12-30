@@ -183,12 +183,13 @@ def test_app_export_replaces_stale_files(tmp_path):
 
 
 def test_supplier_kind_labels_non_companies():
-    assert app_export._supplier_kind("0000015235") == "company"
-    assert app_export._supplier_kind("DEPT518000") == "government"
-    assert app_export._supplier_kind("UNIV678000") == "government"
-    assert app_export._supplier_kind("0820CFD") == "placeholder"
-    assert app_export._supplier_kind("4500SGP") == "placeholder"
-    assert app_export._supplier_kind("UNKNOWN") == "placeholder"
+    assert app_export._supplier_kind("0000015235", "ACME INC") == "company"
+    assert app_export._supplier_kind("0000001357", "COUNTY OF VENTURA") == "public_agency"
+    assert app_export._supplier_kind("DEPT518000", None) == "government"
+    assert app_export._supplier_kind("UNIV678000", None) == "government"
+    assert app_export._supplier_kind("0820CFD", None) == "placeholder"
+    assert app_export._supplier_kind("4500SGP", None) == "placeholder"
+    assert app_export._supplier_kind("UNKNOWN", None) == "placeholder"
 
 
 def test_hhi_and_shard():
@@ -805,6 +806,9 @@ def test_recompetes_list_active_contracts_ending_within_a_year(tmp_path):
     assert first["canonical_name"].upper().startswith("ACME")
     assert first["supplier_kind"] == "company" and first["award_class"] == "C"
     assert {"sb_certified", "dvbe_certified", "cmas_holder", "title"} <= first.keys()
+    # 8660 isn't a department whose rebid signals were checked, so it gets none.
+    assert first["award_family"] == "Formal competitive" and first["rebid"] is None
+    assert rc["reviewed_departments"] == list(app_export.REBID_REVIEWED)
     # The same end dates ride on the incumbent's recent contracts.
     acme = next(
         p
@@ -814,6 +818,30 @@ def test_recompetes_list_active_contracts_ending_within_a_year(tmp_path):
     )
     recent = {c["purchase_document"]: c["end_date"] for c in acme["recent_contracts"]}
     assert recent["R2"] == "2026-08-01" and recent["R8"] is None
+
+
+def test_recompetes_carry_rebid_signals_for_reviewed_departments(tmp_path, monkeypatch):
+    """The export finds a follow-on that is itself outside the one-year window."""
+    monkeypatch.setattr(app_export, "REBID_REVIEWED", ("8660",))
+    title = "Aircraft pilots and mechanics"
+    out, _ = _build(
+        tmp_path,
+        extra_purchases=[("OLD", "2025-01-15", 250_000.0), ("NEW", "2026-08-15", 300_000.0)],
+        source_sql=[
+            (
+                "UPDATE purchases SET first_item_title = ? WHERE purchase_document = ?",
+                [(title, "OLD"), (f"FY 26 {title}", "NEW")],
+            ),
+            (
+                "UPDATE purchases SET end_date = ? WHERE purchase_document = ?",
+                [("2026-09-30", "OLD"), ("2029-09-30", "NEW")],
+            ),
+        ],
+    )
+    (item,) = _load(out / "recompetes.json")["items"]
+    assert (item["purchase_document"], item["rebid"]["status"]) == ("OLD", "likely_replaced")
+    assert item["rebid"]["follow_on"]["purchase_document"] == "NEW"
+    assert item["rebid"]["route"] == "bid"
 
 
 def test_eprocure_url_shapes():
