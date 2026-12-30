@@ -193,9 +193,9 @@ def test_supplier_kind_labels_non_companies():
 
 
 def test_hhi_and_shard():
-    assert app_export._hhi([50.0, 50.0]) == (2, 5000.0, 50.0)
-    assert app_export._hhi([100.0, 0.0, None]) == (1, 10000.0, 100.0)
-    assert app_export._hhi([]) == (0, 0.0, 0.0)
+    assert app_export._hhi([50.0, 50.0]) == (5000.0, 50.0)
+    assert app_export._hhi([100.0, 0.0, None]) == (10000.0, 100.0)
+    assert app_export._hhi([]) == app_export._hhi([-5.0]) == (None, None)  # not "no concentration"
     assert app_export._shard("0000015235") == "35"
     assert app_export._shard("0820CFD") == "xx"
 
@@ -242,7 +242,8 @@ def test_insights_vectors_overview_and_search(tmp_path):
 
 
 def test_size_buckets_and_category_matcher():
-    assert app_export._size_bucket(None) is None
+    # No value recorded adds $0 to every total, so it is counted with the $0 contracts.
+    assert app_export._size_bucket(None) == "adjustment"
     assert app_export._size_bucket(0) == "adjustment"
     assert app_export._size_bucket(-50) == "adjustment"
     assert app_export._size_bucket(9_999.99) == "under-10k"
@@ -395,7 +396,7 @@ def test_no_cmas_store_means_no_cmas_file(tmp_path):
 
 
 def test_explore_cube_ties_to_gold_and_lists_large_contracts(tmp_path):
-    """explore/cube.json sums to gold_document (FY2021-22 on) to the cent; contracts of
+    """explore/cube.json sums to gold_document (every loaded year) to the cent; contracts of
     EXPLORE_LIST_MIN or more are listed per department with their award family and class."""
     out, counts = _build(
         tmp_path,
@@ -404,15 +405,14 @@ def test_explore_cube_ties_to_gold_and_lists_large_contracts(tmp_path):
     cube = _load(out / "explore" / "cube.json")
     col = cube["columns"]
     con = sqlite3.connect(tmp_path / "warehouse-serve.db")
-    n, v = con.execute(
-        "SELECT COUNT(*), SUM(grand_total) FROM gold_document WHERE fiscal_year >= ?",
-        (app_export.EXPLORE_FROM_FY,),
-    ).fetchone()
-    assert (sum(col["count"]), round(sum(col["value"]), 2)) == (n, round(v, 2)) == (2, 255_000.0)
+    n, v = con.execute("SELECT COUNT(*), SUM(grand_total) FROM gold_document").fetchone()
+    # Docs A (150) and B (5000) start in FY2020-21, the other two in FY2023-24.
+    assert (sum(col["count"]), round(sum(col["value"]), 2)) == (n, round(v, 2)) == (4, 260_150.0)
+    assert [y["value"] for y in cube["dimensions"]["fiscal_year"]] == [2021, 2024]
     assert len({len(c) for c in col.values()}) == 1  # columnar arrays line up
-    fam = cube["dimensions"]["family"][col["family"][0]]
-    assert (fam["label"], fam["award_class"]) == ("Formal competitive", "C")
     items = _load(out / "explore" / "contracts" / "8660.json")["items"]
+    fam = cube["dimensions"]["family"][items[0]["family"]]
+    assert (fam["label"], fam["award_class"]) == ("Formal competitive", "C")
     assert [i["purchase_document"] for i in items] == ["BIG"]  # SMALL is counted, not listed
     assert items[0]["scm_code"] == "002" and items[0]["flag"] is None
     assert counts["unmapped_award_methods"] == 0
@@ -432,7 +432,7 @@ def test_explore_cube_ties_to_gold_and_lists_large_contracts(tmp_path):
     # A quarantined value (class Q) is in no Explore total and no listing.
     flags = {("8660", "BIG"): {"award_class": "Q", "flag": "value quarantined", "note": "n"}}
     cube3, contracts3, cov3 = app_export._explore(con, dept_index, methods, flags)
-    assert sum(cube3["columns"]["value"]) == 5_000.0 and "8660" not in contracts3
+    assert sum(cube3["columns"]["value"]) == 10_150.0 and "8660" not in contracts3
     assert cov3["quarantined_value"] == 250_000.0 and cov3["non_procurement_value"] == 0.0
 
 
@@ -604,10 +604,19 @@ def test_headline_check_covers_the_site_totals():
             {
                 "headline": {"total_value": headline},
                 "spend_by_fiscal_year": rows,
+                "undated": {"document_count": 0, "total_value": 0.0},
                 "acquisition_mix": rows,
                 "size_mix": rows,
             },
-            {"size": {"10m-plus": {"total_value": page, "spend_by_fiscal_year": rows}}},
+            {
+                "size": {
+                    "10m-plus": {
+                        "total_value": page,
+                        "spend_by_fiscal_year": rows,
+                        "undated": {"document_count": 0, "total_value": 0.0},
+                    }
+                }
+            },
             {
                 "total_value": registered,
                 "non_procurement_value": 205e9,
@@ -623,6 +632,162 @@ def test_headline_check_covers_the_site_totals():
     ):
         with pytest.raises(app_export.HeadlineMismatchError, match=where):
             run(**skew)
+
+
+# One contract of each kind that once made two pages disagree: (document, start date, value,
+# acquisition type, method, supplier id, supplier).
+_AWKWARD = [
+    ("OLD", "2017-08-01", 700.0, "IT Goods", "Formal - COMPETITIVE", "S1", "Acme"),
+    ("CREDIT", "2023-08-01", -40.0, "IT Goods", "Formal - COMPETITIVE", "S2", "Beta"),
+    ("NODATE", None, None, None, None, "S1", "Acme"),
+    ("IA", "2023-08-01", 9000.0, "NON-IT Services",
+     "Exempt by Law - Interagency Agreement - NON-COMPETITIVELY BID", "S3", "Gamma"),
+]  # fmt: skip
+
+
+def _awkward_build(tmp_path):
+    return _build(
+        tmp_path,
+        source_sql=[
+            (
+                "INSERT INTO purchases (business_unit, purchase_document, version, start_date, "
+                "grand_total, acquisition_type_sub_type, acquisition_method, supplier_id, "
+                "supplier_name, status, department_name) "
+                "VALUES ('8660', ?, '1', ?, ?, ?, ?, ?, ?, 'Active', 'PUC')",
+                _AWKWARD,
+            )
+        ],
+    )[0]
+
+
+def _site(out):
+    """The finished files, as check_counts takes them."""
+    shards = {f.stem[6:]: _load(f)["suppliers"] for f in (out / "suppliers").glob("shard-*.json")}
+    insights = {
+        v: {f.stem: _load(f) for f in (out / "insights" / v).glob("*.json")}
+        for v in ("acquisition", "size", "category")
+    }
+    pages = {f.stem: _load(f) for f in (out / "departments").glob("*.json") if f.stem != "index"}
+    return {
+        "dept_pages": pages,
+        "sup_shards": shards,
+        "overview": _load(out / "insights" / "overview.json"),
+        "insight_pages": insights,
+        "coverage": _load(out / "meta.json")["coverage"],
+        "cube": _load(out / "explore" / "cube.json"),
+    }
+
+
+def test_every_page_counts_the_same_contracts(tmp_path):
+    """The six mismatches found on the live site (2026-12-29): each figure is the same on
+    every page that shows it, and what a page leaves out is stated beside it."""
+    site = _site(_awkward_build(tmp_path))
+    puc, head, cov = site["dept_pages"]["8660"], site["overview"]["headline"], site["coverage"]
+    # A 150, B 5000, OLD 700, CREDIT -40 and NODATE are procurement; IA is not.
+    assert (head["documents"], head["total_value"]) == (5, 5810.0)
+
+    # 1. About splits its contract count the way it splits its value.
+    assert cov["documents"] == 6 and cov["procurement_documents"] == head["documents"]
+    assert (cov["non_procurement_documents"], cov["quarantined_documents"]) == (1, 0)
+    assert cov["procurement_value"] == head["total_value"]
+    # 2. Explore covers every loaded year, and contracts with no start date.
+    cube = site["cube"]
+    years = cube["dimensions"]["fiscal_year"]
+    assert [y["value"] for y in years] == [2018, 2021, 2024, None]
+    fam = [f["award_class"] for f in cube["dimensions"]["family"]]
+    shown = [i for i, f in enumerate(cube["columns"]["family"]) if fam[f] != "X"]
+    assert sum(cube["columns"]["count"][i] for i in shown) == head["documents"]
+    assert sum(cube["columns"]["value"][i] for i in shown) == head["total_value"]
+    # 3. Gamma holds only an interagency agreement: a supplier page, not a company with a contract.
+    assert head["company_count"] == 2
+    assert sum(len(s) for s in site["sup_shards"].values()) == 3
+    # 4. One supplier count per insight page, credits and $0 contracts included.
+    adjustment = site["insight_pages"]["size"]["adjustment"]
+    assert adjustment["concentration"]["supplier_count"] == 2
+    assert adjustment["top_suppliers_total_count"] == 2
+    assert adjustment["concentration"]["hhi"] is None  # no share of a net credit
+    # 5. Concentration by type adds up to the acquisition mix: Beta's credit is in it.
+    goods = next(m for m in puc["market_concentration"] if m["acquisition_type"] == "IT Goods")
+    assert (goods["market_value"], goods["supplier_count"]) == (660.0, 2)
+    assert sum(m["market_value"] for m in puc["market_concentration"]) == puc["total_value"]
+    # 6. The contract with no start date is stated beside every year breakdown it is missing from.
+    acme = site["sup_shards"][app_export._shard("S1")]["S1"]
+    unknown = site["insight_pages"]["acquisition"]["unknown"]
+    for page in (site["overview"], puc, acme, adjustment, unknown):
+        assert page["undated"] == {"document_count": 1, "total_value": 0.0}
+        assert all(y["fiscal_year"] for y in page["spend_by_fiscal_year"])
+    assert sum(r["document_count"] for r in site["overview"]["size_mix"]) == head["documents"]
+
+
+def _drop_first_year(site):
+    c = site["cube"]["columns"]
+    keep = [i for i, y in enumerate(c["fiscal_year"]) if y != 0]
+    site["cube"]["columns"] = {k: [v[i] for i in keep] for k, v in c.items()}
+
+
+@pytest.mark.parametrize(
+    ("where", "break_it"),
+    [
+        ("About", lambda s: s["coverage"].update(procurement_documents=6)),
+        ("Explore 8660", _drop_first_year),
+        ("companies", lambda s: s["overview"]["headline"].update(company_count=3)),
+        (
+            "size adjustment: suppliers",
+            lambda s: s["insight_pages"]["size"]["adjustment"]["concentration"].update(
+                supplier_count=0
+            ),
+        ),
+        (
+            "department 8660: IT Goods concentration",
+            lambda s: next(
+                m
+                for m in s["dept_pages"]["8660"]["market_concentration"]
+                if m["acquisition_type"] == "IT Goods"
+            ).update(market_value=700.0),
+        ),
+        (
+            "department 8660: contracts vs spend_by_fiscal_year",
+            lambda s: s["dept_pages"]["8660"]["undated"].update(document_count=0),
+        ),
+    ],
+)
+def test_build_stops_when_a_mismatch_returns(tmp_path, where, break_it):
+    site = _site(_awkward_build(tmp_path))
+    app_export.check_counts(**site)  # clean as exported
+    break_it(site)
+    with pytest.raises(app_export.HeadlineMismatchError, match=where):
+        app_export.check_counts(**site)
+
+
+def test_export_runs_the_count_check_before_writing(tmp_path, monkeypatch):
+    out, _ = _build(tmp_path)
+    before = (out / "meta.json").read_bytes()
+    real = app_export._explore
+
+    def short(*args):
+        cube, *rest = real(*args)
+        cube["columns"]["count"][0] += 1
+        return cube, *rest
+
+    monkeypatch.setattr(app_export, "_explore", short)
+    with pytest.raises(app_export.HeadlineMismatchError, match="Explore 8660"):
+        app_export.export_app(
+            serve_path=tmp_path / "warehouse-serve.db",
+            app_dir=out,
+            wh_path=tmp_path / "warehouse.db",
+            today="2026-07-25",
+            log=lambda *a: None,
+        )
+    assert (out / "meta.json").read_bytes() == before
+
+
+def test_history_note_names_departments_with_other_first_years():
+    first = {"Justice": 2022, "Education": 2022, "PUC": 2016, "CAL FIRE": 2017, "DSS": 2017}
+    assert app_export.history_note(first) == (
+        "contracts from FY2021-22 (PUC from FY2015-16; CAL FIRE, DSS from FY2016-17)"
+    )
+    assert app_export.history_note({"Justice": 2022}) == "contracts from FY2021-22"
+    assert app_export.history_note({}) == "no contracts with a start date"
 
 
 def test_top_suppliers_carry_per_year_value_and_share(tmp_path):
