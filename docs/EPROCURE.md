@@ -77,7 +77,7 @@ extracts and publishes `eprocure.db` to the private operational dataset via
 1. **In-extractor completeness check** — unique firms ≥ 99% of the site's own
    banner total, else the run fails before writing.
 2. **Event carry-forward** — the events step may fail without discarding the
-   registry. Any slice this run did not bank (failed twice or budget-skipped),
+   registry. Any slice this run did not bank (failed every try or budget-skipped),
    or that shrank below its floor against the published copy (90% Historical,
    50% Posted), is replaced by the published copy (`carry_forward_events`), its
    `extracted_at` still showing its true age. The floor catches a retry that
@@ -160,8 +160,11 @@ Mechanism (recon 2026-07-24) — the overlay, not the PeopleSoft host:
   their stable `data-if-label` attributes.
 - The result banner is a **third** live format, `"Showing Results 1-50 of
   5702"` (see #49). Posted renders in one page; Historical chunks at 50 rows
-  and is paginated with the pager's Next button — the grid's Download button
-  never produces a file (verified twice at 240s).
+  and is paginated with the pager (Next / Previous / Last; View All is never
+  offered). The grid's Download button never produces a file (verified twice
+  at 240s). Last shows a **full** window that ends at the total (`5567-5616 of
+  5616`), so windows read backwards from Last don't line up with Next's
+  (`5601-5616`).
 - Event names carry set-aside markers (`**SB Only**`, `*DVBE Only*`,
   `**Certified SB, including MB, SB-PW, or a DVBE Only**`, `*SB/DVBE ONLY*`,
   `**Small Business Bidders ONLY**`). `eprocure.set_aside_flags` reads the
@@ -178,11 +181,41 @@ Mechanism (recon 2026-07-24) — the overlay, not the PeopleSoft host:
   rows are corrected without a re-scrape.
 - The Posted grid has **no Published Date column** (Historical adds it), so
   `published_date` is NULL on every `posted` row — source truth, not a bug.
-- A page turn occasionally sticks (observed live: the final 1-row page of a
-  Historical year; a mid-walk pager that never renders). Mitigations, all
-  proven live: one re-click per turn, a stuck turn within the >=99% tolerance
-  keeps the slice, and a failed slice is retried once at the back of the queue
-  in a new session before it can fail the run.
+- **Overlay resets** (diagnosed 2026-12-18). The relay sits behind an AWS load
+  balancer (`AWSALB` cookies) and now and then answers with the component's
+  **default page**: Posted, no Year select, row 1, as if the session's search
+  never happened. Those answers take ~5 s, the same as building the component
+  on a cold page load, where a healthy round trip takes 0.3-1 s. A reset can
+  hit any request: choosing Historical, the year, the search or a page turn.
+  Every weekly refresh failure from 2026-11-10 to 12-16 (5 of the 10 runs
+  since 10-20) shows it: the 12-16 run lost 5 of 6 Historical attempts, and
+  a live probe saw 2 resets in ~27 requests. Earlier runs mistook it for slowness. Before the
+  fix, each reset either timed out waiting for a Next button or Year select
+  that would never appear, or was read as the year itself.
+- The page **opens with the Posted list rendered**, so a Historical search's
+  first window must be a new render. Reading that list as the year is how
+  2026-11-24 and 12-08 "completed" every Historical year with that run's
+  Posted count (357, 353); the carry-forward floor caught both.
+- How `_read_slice` copes. Each control waits for its relay answer and then
+  checks the form, instead of sleeping a fixed time: the old fixed 4 s wait
+  checked the form before a ~5 s reset answer had landed. A form or grid that
+  reverts to Posted is a reset. Rows are banked **by position**, and a reset
+  resumes in a new session from whichever end is nearer the unread gap: Next
+  from row 1, or Last then Previous. Restarting from the top re-crosses every
+  page already read, and each turn is another chance of a reset. Where two
+  reads overlap they must hold the same event, and a changed total starts the
+  slice over. Up to 12 resets per slice, and none after the run budget is
+  spent. In a simulation at ~2% of requests (the rate that fits the record),
+  resuming from the nearer end read a 113-page year in full in 99.9% of
+  trials; restarting from the top with one retry, about 1 in 5.
+- A page turn occasionally sticks: the final 1-row page of a Historical year,
+  or a mid-walk pager that never renders. It gets one re-click; a stuck turn
+  within the >=99% tolerance keeps the slice, otherwise it resumes like a
+  reset. A slice that still fails is retried at the back of the queue, up to
+  3 tries in all, before it can fail the run.
+- A **dropped connection** (`net::ERR_CONNECTION_TIMED_OUT` ended the
+  2026-12-29 re-run on its first page) is retried up to 3 times, stopping after
+  ~3 minutes, for the registry and for each event session.
 
 Store semantics: `events` holds **exactly the slices of the latest run**
 (idempotent per-slice replace; a year outside `--years` ages out on the next

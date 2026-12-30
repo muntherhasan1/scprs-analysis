@@ -136,9 +136,12 @@ _HINTS: dict[str, dict[str, str]] = {
             "(upload-on-success held)."
         ),
         "Extract events": (
-            "The CSCR event search on caleprocure.ca.gov stalled or timed out (the "
-            "overlay is slow at times; the 2026-11 failures were "
-            "`Page.wait_for_selector` timeouts). This no longer blocks the registry: "
+            "The CSCR event search on caleprocure.ca.gov failed. Look for `overlay "
+            "reset` lines in the step log: the relay sometimes answers with the "
+            "default Posted page, and each slice resumes in a new session up to 12 "
+            "times. A slice that ran out of resets or budget means resets were "
+            "unusually frequent that run; a `search never rendered` error means "
+            "the site itself was down or slow. This does not block the registry: "
             "slices that did not refresh, or shrank below their floor against the "
             "published copy, are replaced by that copy, the run publishes, and the "
             "last step fails it."
@@ -154,8 +157,10 @@ _HINTS: dict[str, dict[str, str]] = {
         "Fail the run if event slices": (
             "The registry and every refreshed event slice WERE published; the slices "
             "named in this step's error are last run's copy (the carry step's "
-            "summary shows their age). Usually the eProcure site being slow: the "
-            "next weekly run retries, or dispatch the workflow to retry sooner."
+            "summary shows their age). The Extract events step log says why: "
+            "`overlay reset` lines for each lost session, then what ended the "
+            "slice. The next weekly run retries, or dispatch the workflow to "
+            "retry sooner."
         ),
     },
     "eProcure solicitations refresh": {

@@ -519,6 +519,211 @@ def test_refresh_workflow_publishes_the_registry_when_event_slices_fail():
     assert "${{" not in fail["run"]  # inputs via env:, never inline in bash
 
 
+# ------------------------------------------------------ overlay resets (2026-12)
+#
+# The fake mirrors the live overlay as measured on 2026-12-18 (request timing
+# logged per relay round trip): 50-row windows; Last shows a FULL window ending
+# at the total (5567-5616 of 5616 — not aligned with Next's 5601-5616); the
+# Posted list is already on screen when the page opens; a re-render lands a
+# beat after the relay answers; and on some requests the relay answers with
+# the component's default Posted page (a ~5 s answer: the session's search is
+# gone, and with it the Year select, the year and the page).
+
+
+class _Site:
+    """Server state shared by every session. ``resets`` / ``stuck`` are relay
+    request numbers (1-based, counted across sessions) that come back as the
+    default Posted page / never move the grid."""
+
+    def __init__(self, historical, *, posted=7, size=50, resets=(), stuck=()):
+        self.lists = {
+            "Posted": [f"P-{i}" for i in range(1, posted + 1)],
+            "Historical": [f"H-{i}" for i in range(1, historical + 1)],
+        }
+        self.size = size
+        self.resets, self.stuck = set(resets), set(stuck)
+        self.requests = 0
+        self.sessions = []  # the actions of each session, in order
+        self.on_reset = None
+
+    def request(self):
+        self.requests += 1
+        if self.requests in self.resets:
+            if self.on_reset:
+                self.on_reset()
+            return "reset"
+        return "stuck" if self.requests in self.stuck else "ok"
+
+
+class _FakeOverlay:
+    def __init__(self, site):
+        self.site = site
+        self.actions = []
+        site.sessions.append(self.actions)
+        self._reset()
+        self.shown = (self.listing, self.window)
+        self.stale = 0  # grid polls that still show the previous render
+
+    def _reset(self):
+        self.status, self.year, self.listing = "Posted", None, "Posted"
+        self.window = (1, len(self.site.lists["Posted"]))
+
+    def open(self):
+        pass
+
+    def wait(self, _ms):
+        pass
+
+    def form(self):
+        return self.status, self.year
+
+    def grid(self):
+        if self.stale:
+            self.stale -= 1
+        else:
+            self.shown = (self.listing, self.window)
+        listing, (s, e) = self.shown
+        ids = self.site.lists[listing]
+        return s, e, len(ids), f"{ids[s - 1]}|{e - s + 1}", e - s + 1
+
+    def rows(self):
+        listing, (s, e) = self.shown
+        return [
+            {"event_id": i, "department_name": "D"} for i in self.site.lists[listing][s - 1 : e]
+        ]
+
+    def _send(self, action, stale):
+        self.actions.append(action)
+        self.stale = stale
+        outcome = self.site.request()
+        if outcome == "reset":
+            self._reset()
+        return outcome == "ok"
+
+    def select_status(self, label):
+        if self._send(f"status:{label}", 0):
+            self.status, self.year = label, ("ALL" if label == "Historical" else None)
+
+    def select_year(self, year):
+        if self.year is None:  # only Historical renders it; Playwright would time out
+            raise eprocure.PWTimeout("locator.select_option: Timeout 30000ms exceeded.")
+        if self._send(f"year:{year}", 0):
+            self.year = str(year)
+
+    def search(self):
+        if self._send("search", 2):
+            self.listing = self.status
+            self.window = (1, min(self.site.size, len(self.site.lists[self.listing])))
+
+    def turn(self, button):
+        if not self._send(button, 1):
+            return
+        n, size = len(self.site.lists[self.listing]), self.site.size
+        s, e = self.window
+        s = {"Next": e + 1, "Previous": max(1, s - size), "Last": max(1, n - size + 1)}[button]
+        self.window = (s, min(n, s + size - 1))
+
+
+def _read(site, year=2025, **kw):
+    kw.setdefault("timeout_ms", 6_000)
+    key = f"historical:{year}" if year else "posted"
+    return eprocure._read_slice(lambda: _FakeOverlay(site), key, year, **kw)
+
+
+def _ids(rows):
+    return [r["event_id"] for r in rows]
+
+
+def test_read_slice_reads_a_year_in_one_session():
+    site = _Site(historical=120)
+    rows, total = _read(site)
+    assert total == 120 and _ids(rows) == site.lists["Historical"]
+    assert site.sessions == [["status:Historical", "year:2025", "search", "Next", "Next"]]
+
+
+def test_read_slice_reads_posted_in_one_page():
+    site = _Site(historical=120, posted=328)
+    rows, total = _read(site, year=None)
+    assert total == 328 and _ids(rows) == site.lists["Posted"]
+    assert site.sessions == [["search"]]
+
+
+def test_read_slice_never_takes_the_posted_list_on_screen_for_a_year():
+    """2026-11-24 and 12-08: every Historical year "completed" with that run's
+    Posted count (357, 353): the first poll after Search read the Posted list
+    the page opens with. Same size here, so only the render can tell them apart."""
+    site = _Site(historical=40, posted=40)
+    rows, _ = _read(site)
+    assert _ids(rows) == site.lists["Historical"]
+
+
+@pytest.mark.parametrize("request_no", [1, 2, 3, 4], ids=["status", "year", "search", "turn"])
+def test_read_slice_recovers_a_reset_in_a_new_session(request_no):
+    """2026-12-16 and live 12-18: the relay's answer to choosing Historical,
+    the year, the search or a page turn came back as the default Posted page."""
+    site = _Site(historical=120, resets={request_no})
+    rows, total = _read(site)
+    assert total == 120 and _ids(rows) == site.lists["Historical"]
+    assert len(site.sessions) == 2
+
+
+def test_read_slice_resumes_a_late_reset_from_the_last_page():
+    """A reset on the 18th of 19 turns: the new session must not walk 18 Next
+    turns again (each can reset too) — it reads back from Last, whose window
+    is not aligned with Next's, so rows are stitched by position."""
+    site = _Site(historical=1000, resets={3 + 18})
+    rows, total = _read(site)
+    assert total == 1000 and _ids(rows) == site.lists["Historical"]
+    assert site.sessions[1] == ["status:Historical", "year:2025", "search", "Last", "Previous"]
+
+
+def test_read_slice_starts_over_when_the_result_set_changed():
+    """An event completed between sessions: positions shifted, so the rows
+    already read can't be stitched to the new session's."""
+    site = _Site(historical=120, resets={4})
+    site.on_reset = lambda: site.lists["Historical"].insert(0, "H-new")
+    rows, total = _read(site)
+    assert total == 121 and _ids(rows) == site.lists["Historical"]
+    assert len(site.sessions) == 2  # seen from the total, before any row disagrees
+
+
+def test_read_slice_starts_over_when_a_position_holds_another_event():
+    site = _Site(historical=120, resets={4})
+    site.on_reset = site.lists["Historical"].reverse
+    rows, total = _read(site)
+    assert total == 120 and _ids(rows) == site.lists["Historical"]
+    assert len(site.sessions) == 3  # the mismatch itself forces a clean session
+
+
+def test_read_slice_clicks_a_swallowed_turn_once_more():
+    site = _Site(historical=120, stuck={4})
+    rows, _ = _read(site)
+    assert _ids(rows) == site.lists["Historical"]
+    assert site.sessions == [["status:Historical", "year:2025", "search", "Next", "Next", "Next"]]
+
+
+def test_read_slice_keeps_a_slice_stuck_within_tolerance(capsys):
+    """Seen live: the final 1-row page of a year never renders."""
+    site = _Site(historical=5001, stuck={3 + 100, 3 + 101})
+    rows, total = _read(site)
+    assert total == 5001 and _ids(rows) == site.lists["Historical"][:5000]
+    assert "within tolerance" in capsys.readouterr().out
+
+
+def test_read_slice_gives_up_after_too_many_resets():
+    site = _Site(historical=120, resets=range(1, 1000))
+    with pytest.raises(eprocure.EprocureError, match="reset 4 times"):
+        _read(site, max_resets=3)
+    assert len(site.sessions) == 4
+
+
+def test_read_slice_does_not_reset_past_the_budget():
+    site = _Site(historical=120, resets={1})
+    with pytest.raises(eprocure.EprocureError, match="budget"):
+        _read(site, deadline=0)
+    assert len(site.sessions) == 1
+
+
 # ------------------------------------------------------------ failure evidence
 
 
@@ -624,6 +829,79 @@ def test_registry_captures_evidence_before_the_browser_closes(monkeypatch, tmp_p
         eprocure.download_registry(out_dir=tmp_path)
     assert calls == ["capture", "browser-close"]
     assert _captured(evidence) == ["registry"]
+
+
+class _GotoPage:
+    """goto raises each queued error in turn, then succeeds; ``clock`` advances
+    by ``took`` seconds per goto and by every wait."""
+
+    def __init__(self, errors, took=1.0):
+        self.errors, self.took = list(errors), took
+        self.gotos, self.clock = 0, 0.0
+
+    def goto(self, _url, **_k):
+        self.gotos += 1
+        self.clock += self.took
+        if self.errors:
+            raise self.errors.pop(0)
+
+    def wait_for_timeout(self, ms):
+        self.clock += ms / 1000
+
+
+def _refused(code="ERR_CONNECTION_TIMED_OUT"):
+    return eprocure.PWError(f"Page.goto: net::{code} at {eprocure.REGISTRY_URL}")
+
+
+def _goto(monkeypatch, page):
+    monkeypatch.setattr(eprocure, "monotonic", lambda: page.clock)
+    eprocure._goto(page, eprocure.REGISTRY_URL, 1_000)
+
+
+def test_goto_retries_a_failed_connection(monkeypatch, capsys):
+    """Live 2026-12-29: one net::ERR_CONNECTION_TIMED_OUT on the first page
+    ended the whole refresh, while the site answered minutes later."""
+    page = _GotoPage([_refused(), _refused("ERR_EMPTY_RESPONSE")])
+    _goto(monkeypatch, page)
+    assert page.gotos == 3
+    assert "ERR_CONNECTION_TIMED_OUT" in capsys.readouterr().out
+
+
+def test_goto_gives_up_after_its_tries(monkeypatch):
+    page = _GotoPage([_refused()] * 9)
+    with pytest.raises(eprocure.EprocureError, match="ERR_CONNECTION_TIMED_OUT"):
+        _goto(monkeypatch, page)
+    assert page.gotos == eprocure._GOTO_TRIES
+
+
+def test_goto_stops_retrying_slow_failures_early(monkeypatch):
+    """A black-holed connect takes ~130 s to fail; three of those would eat the
+    job's headroom under timeout-minutes."""
+    page = _GotoPage([_refused()] * 9, took=130)
+    with pytest.raises(eprocure.EprocureError):
+        _goto(monkeypatch, page)
+    assert page.gotos == 2
+
+
+@pytest.mark.parametrize(
+    "error", [eprocure.PWTimeout("Timeout 1000ms exceeded."), RuntimeError("Target closed")]
+)
+def test_goto_does_not_retry_other_errors(monkeypatch, error):
+    page = _GotoPage([error])
+    with pytest.raises(type(error)):
+        _goto(monkeypatch, page)
+    assert page.gotos == 1
+
+
+def test_a_refused_connection_fails_the_slice_attempt_not_the_run(monkeypatch, tmp_path):
+    """Slices open many sessions; one that cannot connect must be retried like
+    any other failed attempt, so the slices after it still get their chance."""
+    calls = []
+    evidence = _fake_playwright(monkeypatch, tmp_path, _refused(), calls)
+    monkeypatch.setattr(eprocure, "_GOTO_TRIES", 1)
+    with pytest.raises(eprocure.EprocureError, match="posted"):
+        eprocure.download_events(lambda *_a: None, years=())
+    assert len(_captured(evidence)) == eprocure._EVENT_ATTEMPTS
 
 
 def test_extract_events_logs_the_site_status_mix(monkeypatch, tmp_path, capsys):
